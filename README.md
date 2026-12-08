@@ -46,6 +46,21 @@ cd quest-board
 # or: node quest-board.js --no-anim
 ```
 
+### 🌐 Web Version (Shared Vault)
+
+Run the browser version against the **exact same AES-256-GCM encrypted `.quest-vault.enc.json` vault** used by the terminal app:
+
+```powershell
+cd quest-board
+.\quest web
+# or: .\quest-web
+# or: npm run web
+# or: node quest-board.js web --port 3777 --no-open
+```
+
+- Both the Terminal TUI/CLI and Web UI read and write the same `.quest-vault.enc.json` file, so quests, Daily Rituals, XP, Gold, Biomes, Relics, and Tavern Leave stay in sync.
+- Switching between the two: unlock in the browser with your existing passphrase (or create a new vault if starting fresh). The Web UI automatically checks `.quest-vault.enc.json` for external CLI/TUI changes when you return to the tab or click **Sync** (avoid running interactive TUI edits and Web UI edits simultaneously).
+
 ---
 
 ## ⌨️ Interactive Hotkeys

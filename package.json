@@ -10,6 +10,7 @@
   },
   "scripts": {
     "start": "node quest-board.js",
+    "web": "node quest-board.js web",
     "list": "node quest-board.js list",
     "rituals": "node quest-board.js ritual list",
     "fate": "node quest-board.js fate",

@@ -1613,6 +1613,9 @@ function parseCliArgs(argv) {
     view: 'board',
     cols: 110,
     rows: 32,
+    port: null,
+    host: '127.0.0.1',
+    noOpen: false,
     help: false,
   };
 
@@ -1633,6 +1636,10 @@ function parseCliArgs(argv) {
     else if (a === '--view' && args[i + 1]) opts.view = args[++i].toLowerCase();
     else if (a === '--cols' && args[i + 1]) opts.cols = Math.max(80, parseInt(args[++i], 10) || 110);
     else if (a === '--rows' && args[i + 1]) opts.rows = Math.max(24, parseInt(args[++i], 10) || 32);
+    else if (a === '--port' && args[i + 1]) opts.port = parseInt(args[++i], 10);
+    else if (a === '--host' && args[i + 1]) opts.host = args[++i];
+    else if (a === '--no-open') opts.noOpen = true;
+    else if (a === '--web') opts.command = 'web';
     else if (a === '--active' || a === '-a') opts.active = true;
     else if (a === '--plain' || a === '--default-view') opts.biome = 'default';
     else if (a === '--no-anim') opts.noAnim = true;
@@ -1640,7 +1647,7 @@ function parseCliArgs(argv) {
     else if (a === '--list' || a === 'list' || a === 'status') {
       if (!opts.command) opts.command = 'list';
       else if (opts.command === 'ritual' && !opts.subcommand) opts.subcommand = 'list';
-    } else if (!opts.command && ['add', 'done', 'fate', 'leave', 'ritual', 'render-preview'].includes(a)) {
+    } else if (!opts.command && ['add', 'done', 'fate', 'leave', 'ritual', 'render-preview', 'web'].includes(a)) {
       opts.command = a;
     } else if (opts.command === 'ritual' && !opts.subcommand && ['list', 'add', 'hit'].includes(a)) {
       opts.subcommand = a;
@@ -1658,6 +1665,9 @@ ${paint('⚔  AETHORIA GUILDHALL v2 — ENCRYPTED TERMINAL QUEST BOARD  ⚔', { 
 
 ${paint('Interactive Full-Screen TUI (Layouts: [F1] Board · [F2] War Table · [F3] Battle Arena):', { fg: '#f09d38' })}
   node quest-board.js [--plain] [--no-anim] [--no-lighting]
+
+${paint('Local Web Version (Shares the exact same encrypted vault):', { fg: '#4cc9f0' })}
+  node quest-board.js web [--port 3777] [--no-open] [--plain]
 
 ${paint('Quick Quest CLI Commands:', { fg: '#f09d38' })}
   node quest-board.js list                 Show Hero, Daily Rituals, Active Pouch & Board
@@ -1736,6 +1746,12 @@ async function main() {
   const opts = parseCliArgs(process.argv);
   if (opts.help) {
     printCliHelp();
+    return;
+  }
+
+  if (opts.command === 'web') {
+    const { startWebServer } = await import('./src/web/server.js');
+    await startWebServer(opts);
     return;
   }
 
