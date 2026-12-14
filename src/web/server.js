@@ -57,6 +57,18 @@ import { activeSeason, seasonById, formatSeasonWindow } from '../seasons.js';
 import { generateEncounter } from '../monsters.js';
 import { paint } from '../color.js';
 import { getHelpSections } from '../layouts/chrome.js';
+import {
+  DAY_PHASES,
+  PHASE_IDS,
+  ensureDayPlanShape,
+  reconcileDayPlan,
+  ensureInDayPlanBeforeComplete,
+  addDayPlanItem,
+  moveDayPlanItem,
+  shiftDayPlanItem,
+  removeDayPlanItem,
+  buildDayVisualizerDerived,
+} from './dayPlan.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -222,6 +234,7 @@ export class VaultSession {
     const cleanName = String(heroName ?? '').trim() || 'Wayfarer';
     this.state = createInitialState(cleanName);
     this.password = cleanPass;
+    reconcileDayPlan(this.state);
     this._applyStartupFlagsIfNeeded();
     this.save();
     this.speech = generateGuildmasterSpeech(this.state);
@@ -245,6 +258,7 @@ export class VaultSession {
     this.state = loaded;
     this.password = cleanPass;
     reconcileDailyState(this.state);
+    reconcileDayPlan(this.state);
     this._applyStartupFlagsIfNeeded();
     this.save();
     this.speech = generateGuildmasterSpeech(this.state);
@@ -295,6 +309,7 @@ export class VaultSession {
       try {
         const reloaded = loadVaultFromFile(this.vaultPath, this.password);
         reconcileDailyState(reloaded);
+        reconcileDayPlan(reloaded);
         this.state = reloaded;
         this.lastMtimeMs = diskMtime;
         this.speech = generateGuildmasterSpeech(this.state);
@@ -308,6 +323,7 @@ export class VaultSession {
     const todayKey = getLocalDateKey();
     if (this.state.hero?.dailyLogDate !== todayKey) {
       reconcileDailyState(this.state);
+      reconcileDayPlan(this.state);
       this.save();
       this.speech = {
         mood: 'hype',
@@ -416,6 +432,7 @@ export class VaultSession {
         helpSections: getHelpSections(biome),
         questMeta,
         ritualMeta,
+        dayVisualizer: buildDayVisualizerDerived(this.state, now),
       },
     };
   }
@@ -510,10 +527,23 @@ export class VaultSession {
     switch (body.type) {
       case 'set_layout': {
         const layout = String(body.layout || '');
-        if (!['classic', 'wartable', 'arena'].includes(layout)) {
+        if (!['classic', 'wartable', 'arena', 'day'].includes(layout)) {
           throw new HttpError(400, 'Invalid layout.');
         }
-        state.hero.layout = layout;
+        const plan = ensureDayPlanShape(state);
+        if (layout === 'day') {
+          reconcileDayPlan(state);
+          plan.webLayoutActive = true;
+          this.speech = {
+            mood: 'idle',
+            line: biome.isPlain
+              ? 'Opened Day Visualizer — order Morning, Afternoon & Evening.'
+              : '☀ Opened Day Visualizer! Arrange your Morning, Afternoon & Evening.',
+          };
+        } else {
+          state.hero.layout = layout;
+          plan.webLayoutActive = false;
+        }
         event.layout = layout;
         break;
       }
@@ -551,6 +581,9 @@ export class VaultSession {
           combatLog: [],
         };
         state.quests.unshift(quest);
+        if (PHASE_IDS.includes(body.dayPhase)) {
+          addDayPlanItem(state, { kind: 'quest', id: quest.id, phase: body.dayPhase });
+        }
         this.speech = { mood: 'hype', line: `"Posted [${rank}-Rank] '${title}' to ${realm}!"` };
         event = { kind: 'quest_create', questId: quest.id, title: quest.title };
         break;
@@ -686,6 +719,7 @@ export class VaultSession {
           event = { kind: 'quest_complete', alreadyDone: true };
           break;
         }
+        ensureInDayPlanBeforeComplete(state, 'quest', q.id);
         const res = completeQuest(state, q);
         let msg = biome.isPlain
           ? `✔ Completed '${q.title}' -> +${res.finalXp} XP, +${res.finalGold}${v.currencyShort}!`
@@ -802,6 +836,9 @@ export class VaultSession {
           todayLedger: null,
         };
         state.rituals.unshift(ritual);
+        if (PHASE_IDS.includes(body.dayPhase)) {
+          addDayPlanItem(state, { kind: 'ritual', id: ritual.id, phase: body.dayPhase });
+        }
         this.speech = {
           mood: 'hype',
           line: `Added repeating ${v.ritual}: '${title}' (${CADENCES[cadence].label}, ${targetCount}x).`,
@@ -964,6 +1001,7 @@ export class VaultSession {
 
       case 'ritual_strike': {
         const r = this._findRitual(body.id);
+        ensureInDayPlanBeforeComplete(state, 'ritual', r.id);
         const res = strikeRitual(state, r);
         if (!res) {
           shouldSave = false;
@@ -1021,6 +1059,7 @@ export class VaultSession {
           event = { kind: 'ritual_complete', ritualId: r.id, alreadyDone: true };
           break;
         }
+        ensureInDayPlanBeforeComplete(state, 'ritual', r.id);
         r.progressCount = Math.max(0, (r.targetCount || 1) - 1);
         const res = strikeRitual(state, r);
         if (res && !res.alreadyDone) {
@@ -1226,11 +1265,83 @@ export class VaultSession {
         break;
       }
 
+      case 'day_add_item': {
+        const res = addDayPlanItem(state, {
+          kind: body.kind,
+          id: body.id,
+          phase: body.phase || 'morning',
+          index: body.index,
+        });
+        if (!res.ok) throw new HttpError(400, res.error);
+        const phaseMeta = DAY_PHASES.find((p) => p.id === res.phase);
+        this.speech = {
+          mood: 'hype',
+          line: `★ Added '${res.item.title}' to ${phaseMeta ? phaseMeta.label : res.phase}.`,
+        };
+        event = {
+          kind: 'day_add_item',
+          itemKind: body.kind,
+          id: body.id,
+          phase: res.phase,
+          index: res.index,
+        };
+        break;
+      }
+
+      case 'day_move_item': {
+        const res = moveDayPlanItem(state, {
+          kind: body.kind,
+          id: body.id,
+          toPhase: body.toPhase,
+          toIndex: body.toIndex,
+        });
+        if (!res.ok) throw new HttpError(400, res.error);
+        const phaseMeta = DAY_PHASES.find((p) => p.id === res.toPhase);
+        this.speech = {
+          mood: 'idle',
+          line: `Scheduled in ${phaseMeta ? `${phaseMeta.icon} ${phaseMeta.label}` : res.toPhase}.`,
+        };
+        event = { kind: 'day_move_item', itemKind: body.kind, id: body.id, ...res };
+        break;
+      }
+
+      case 'day_shift_item': {
+        const res = shiftDayPlanItem(state, {
+          kind: body.kind,
+          id: body.id,
+          delta: body.delta,
+        });
+        if (!res.ok) throw new HttpError(400, res.error);
+        shouldSave = Boolean(res.moved);
+        event = { kind: 'day_shift_item', itemKind: body.kind, id: body.id, ...res };
+        break;
+      }
+
+      case 'day_remove_item': {
+        removeDayPlanItem(state, { kind: body.kind, id: body.id });
+        this.speech = {
+          mood: 'idle',
+          line: `Removed from Today's timeline & ${v.pouch}.`,
+        };
+        event = { kind: 'day_remove_item', itemKind: body.kind, id: body.id };
+        break;
+      }
+
+      case 'day_toggle_hide_completed': {
+        const plan = reconcileDayPlan(state);
+        plan.hideCompleted = body.hideCompleted !== undefined
+          ? Boolean(body.hideCompleted)
+          : !plan.hideCompleted;
+        event = { kind: 'day_toggle_hide_completed', hideCompleted: plan.hideCompleted };
+        break;
+      }
+
       default:
         throw new HttpError(400, `Unknown action type: ${body.type}`);
     }
 
     if (shouldSave) {
+      reconcileDayPlan(state);
       this.save();
     }
     return {

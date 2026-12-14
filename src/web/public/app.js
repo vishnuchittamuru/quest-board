@@ -28,7 +28,17 @@ const ui = {
   },
   modal: null,
   dragQuestId: null,
+  selectedDayTarget: null, // { kind: 'quest'|'ritual', id: string }
+  daySideTab: 'add', // 'add' | 'inspector'
+  dayPickerSearch: '',
+  dayPickerRealm: 'ALL',
+  dayDrag: null, // { kind: 'quest'|'ritual', id: string }
 };
+
+function getActiveWebLayout() {
+  if (ui.payload?.derived?.dayVisualizer?.webLayoutActive) return 'day';
+  return ui.payload?.state?.hero?.layout || 'classic';
+}
 
 function escapeHtml(str) {
   return String(str ?? '')
@@ -403,8 +413,47 @@ function getArenaTarget() {
   return null;
 }
 
+function getDayTimelineEntries(includeHidden = true) {
+  const state = ui.payload?.state;
+  const dayViz = ui.payload?.derived?.dayVisualizer;
+  if (!state || !dayViz) return [];
+  const questsById = new Map((state.quests || []).map((q) => [q.id, q]));
+  const ritualsById = new Map((state.rituals || []).map((r) => [r.id, r]));
+  const out = [];
+  for (const phase of dayViz.phases || []) {
+    for (const entry of phase.items || []) {
+      if (!includeHidden && dayViz.hideCompleted && entry.completed) continue;
+      const item = entry.kind === 'ritual' ? ritualsById.get(entry.id) : questsById.get(entry.id);
+      if (!item) continue;
+      out.push({ ...entry, item });
+    }
+  }
+  return out;
+}
+
+function getSelectedDayItem() {
+  const entries = getDayTimelineEntries(true);
+  if (entries.length === 0) {
+    ui.selectedDayTarget = null;
+    return null;
+  }
+  if (ui.selectedDayTarget) {
+    const match = entries.find(
+      (e) => e.kind === ui.selectedDayTarget.kind && e.id === ui.selectedDayTarget.id
+    );
+    if (match) return { kind: match.kind, item: match.item, entry: match };
+  }
+  const preferred = entries.find((e) => e.isUpNext) || entries.find((e) => !e.completed) || entries[0];
+  ui.selectedDayTarget = { kind: preferred.kind, id: preferred.id };
+  return { kind: preferred.kind, item: preferred.item, entry: preferred };
+}
+
 function getFocusedItem() {
-  const layout = ui.payload?.state?.hero?.layout || 'classic';
+  const layout = getActiveWebLayout();
+  if (layout === 'day') {
+    const selected = getSelectedDayItem();
+    return selected ? { kind: selected.kind, item: selected.item } : null;
+  }
   if (layout === 'wartable') {
     const cols = buildWarTableColumns();
     const col = cols[Math.max(0, Math.min(ui.warCol, cols.length - 1))];
@@ -650,7 +699,7 @@ function renderTopChrome() {
   const hero = state.hero;
   const biome = derived.biome;
   const v = biome.vocab;
-  const layout = hero.layout || 'classic';
+  const layout = getActiveWebLayout();
   const xpPct = Math.min(100, Math.round((hero.xp / Math.max(1, derived.xpReq)) * 100));
 
   const openCount = (state.quests || []).filter((q) => q.status === 'open').length;
@@ -700,6 +749,7 @@ function renderTopChrome() {
             <button class="layout-btn ${layout === 'classic' ? 'active' : ''}" data-action="set-layout" data-layout="classic">[F1] Board</button>
             <button class="layout-btn ${layout === 'wartable' ? 'active' : ''}" data-action="set-layout" data-layout="wartable">[F2] ${biome.isPlain ? 'Kanban' : 'War Table'}</button>
             <button class="layout-btn ${layout === 'arena' ? 'active' : ''}" data-action="set-layout" data-layout="arena">[F3] ${biome.isPlain ? 'Focus' : 'Arena'}</button>
+            <button class="layout-btn ${layout === 'day' ? 'active' : ''}" data-action="set-layout" data-layout="day">[F4] Day</button>
           </div>
           <button class="btn btn-primary btn-sm" data-action="open-create">+ New</button>
           <button class="btn btn-sm" data-action="roll-fate" title="Shortcut: d">${escapeHtml(v.fate)}</button>
@@ -1678,6 +1728,339 @@ function renderArena() {
 }
 
 // ============================================================================
+// RENDERING: [F4] DAY VISUALIZER (WEB-ONLY)
+// ============================================================================
+
+function renderDayTimelineCard(entry, item, derived, dayViz, selected) {
+  const isRitual = entry.kind === 'ritual';
+  const v = derived.biome.vocab;
+  const isSelected = selected && selected.kind === entry.kind && selected.item.id === item.id;
+  const rankMeta = derived.ranks[item.rank] || derived.ranks.C;
+  const mult = item.bountyMultiplier || 1;
+  const xpPreview = isRitual
+    ? Math.round(rankMeta.xp * 0.75 * (derived.ritualMeta[item.id]?.mastery?.mult || 1))
+    : Math.round(rankMeta.xp * mult);
+
+  const steps = Array.isArray(item.steps) ? item.steps : [];
+  const stepsDone = steps.filter((s) => s.done).length;
+
+  let subProgressHtml = '';
+  if (isRitual) {
+    const rMeta = derived.ritualMeta[item.id] || {};
+    const showBar = (item.targetCount || 1) > 1 || steps.length > 0;
+    if (showBar) {
+      const pct = rMeta.pctProgress ?? (entry.completed ? 100 : 0);
+      const label = steps.length > 0
+        ? `${stepsDone}/${steps.length} sub-tasks`
+        : `${item.progressCount || 0}/${item.targetCount || 1} charges`;
+      subProgressHtml = `
+        <div class="timeline-sub-progress">
+          <div class="bar-track"><div class="bar-fill" style="width:${pct}%;background:var(--ritual)"></div></div>
+          <span class="mono">${escapeHtml(label)}</span>
+        </div>
+      `;
+    }
+  } else {
+    const qMeta = derived.questMeta[item.id] || {};
+    const pct = qMeta.pctProgress ?? (entry.completed ? 100 : 0);
+    if (steps.length > 0 || pct > 0) {
+      const label = steps.length > 0 ? `${stepsDone}/${steps.length} steps` : `${pct}%`;
+      subProgressHtml = `
+        <div class="timeline-sub-progress">
+          <div class="bar-track"><div class="bar-fill" style="width:${pct}%;background:${entry.completed ? 'var(--success)' : 'var(--xp-bar)'}"></div></div>
+          <span class="mono">${escapeHtml(label)}</span>
+        </div>
+      `;
+    }
+  }
+
+  const rMeta = isRitual ? derived.ritualMeta[item.id] : null;
+  const cadShort = isRitual ? derived.cadences[item.cadence]?.short || 'DAILY' : null;
+  const isFirst = entry.seq <= 1;
+  const isLast = entry.seq >= dayViz.totalCount;
+
+  const actionBtns = [];
+  actionBtns.push(
+    `<button class="btn btn-xs" data-action="day-shift" data-delta="-1" data-kind="${entry.kind}" data-id="${escapeHtml(item.id)}" title="Move earlier ([ or Shift+Up)" ${isFirst ? 'disabled' : ''}>▲</button>`
+  );
+  actionBtns.push(
+    `<button class="btn btn-xs" data-action="day-shift" data-delta="1" data-kind="${entry.kind}" data-id="${escapeHtml(item.id)}" title="Move later (] or Shift+Down)" ${isLast ? 'disabled' : ''}>▼</button>`
+  );
+  if (isRitual) {
+    if (!entry.completed) {
+      actionBtns.push(
+        `<button class="btn btn-xs btn-success" data-action="ritual-strike" data-id="${escapeHtml(item.id)}" title="Log progress">+1</button>`,
+        `<button class="btn btn-xs" data-action="enter-arena" data-kind="ritual" data-id="${escapeHtml(item.id)}" title="Focus Mode">⚔</button>`
+      );
+    } else if (rMeta?.canReset) {
+      actionBtns.push(
+        `<button class="btn btn-xs" data-action="ritual-reset" data-id="${escapeHtml(item.id)}" title="Reset today's progress">↺</button>`
+      );
+    }
+  } else if (item.status === 'done') {
+    actionBtns.push(
+      `<button class="btn btn-xs" data-action="quest-reopen" data-id="${escapeHtml(item.id)}" title="Reopen">↺</button>`
+    );
+  } else {
+    actionBtns.push(
+      `<button class="btn btn-xs btn-success" data-action="quest-complete" data-id="${escapeHtml(item.id)}" title="Complete">✔</button>`,
+      `<button class="btn btn-xs" data-action="enter-arena" data-kind="quest" data-id="${escapeHtml(item.id)}" title="Focus Mode">⚔</button>`
+    );
+  }
+  actionBtns.push(
+    `<button class="btn btn-xs btn-danger" data-action="day-remove" data-kind="${entry.kind}" data-id="${escapeHtml(item.id)}" title="Remove from Today & ${escapeHtml(v.pouch)}">✕</button>`
+  );
+
+  return `
+    <div class="timeline-row ${entry.completed ? 'is-done' : ''} ${entry.isUpNext ? 'is-up-next' : ''}">
+      <div class="timeline-rail" title="Slot #${entry.seq}">
+        <div class="timeline-node">${entry.completed ? '✓' : entry.seq}</div>
+      </div>
+      <div class="timeline-card ${isSelected ? 'is-selected' : ''}"
+           draggable="true"
+           data-action="day-select"
+           data-kind="${entry.kind}"
+           data-id="${escapeHtml(item.id)}"
+           data-day-drag-kind="${entry.kind}"
+           data-day-drag-id="${escapeHtml(item.id)}"
+           data-day-phase="${escapeHtml(entry.phase)}"
+           data-day-card-index="${entry.phaseIndex}">
+        <div class="timeline-card-top">
+          <div class="timeline-card-main">
+            <span class="timeline-drag-handle" title="Drag card to reorder or switch phase">⋮⋮</span>
+            <div class="timeline-card-title-wrap">
+              <div class="timeline-card-title">${escapeHtml(item.title)}</div>
+              <div class="timeline-card-meta">
+                ${entry.isUpNext ? '<span class="tag up-next">UP NEXT</span>' : ''}
+                ${entry.completed ? '<span class="tag done-tag">DONE</span>' : ''}
+                ${
+                  isRitual
+                    ? `<span class="tag">${escapeHtml(v.ritual)} · ${escapeHtml(cadShort)} · ${item.progressCount || 0}/${item.targetCount || 1}</span>`
+                    : `<span class="tag">[${escapeHtml(item.rank)}] ${escapeHtml(item.realm || 'General')}</span>`
+                }
+                ${!isRitual && item.recurrence ? `<span class="tag">⟳ ${escapeHtml(derived.cadences[item.recurrence]?.short || '')}</span>` : ''}
+                <span class="tag mono">+${xpPreview} XP</span>
+              </div>
+            </div>
+          </div>
+          <div class="timeline-card-actions">${actionBtns.join('')}</div>
+        </div>
+        ${subProgressHtml}
+      </div>
+    </div>
+  `;
+}
+
+function renderDayAddPicker(state, derived, dayViz) {
+  const v = derived.biome.vocab;
+  const realms = getRealmsList();
+  const qIds = new Set(dayViz.availableQuestIds || []);
+  const rIds = new Set(dayViz.availableRitualIds || []);
+  const qLower = ui.dayPickerSearch.trim().toLowerCase();
+
+  const matchesFilter = (item) => {
+    if (ui.dayPickerRealm !== 'ALL' && (item.realm || 'General') !== ui.dayPickerRealm) return false;
+    if (qLower) {
+      const hay = `${item.title} ${item.realm || ''} ${(item.notes || []).join(' ')}`.toLowerCase();
+      if (!hay.includes(qLower)) return false;
+    }
+    return true;
+  };
+
+  const ritualsAvail = (state.rituals || [])
+    .filter((r) => rIds.has(r.id) && matchesFilter(r))
+    .sort((a, b) => Number(Boolean(derived.ritualMeta[b.id]?.dueToday)) - Number(Boolean(derived.ritualMeta[a.id]?.dueToday)));
+
+  const questsAvail = (state.quests || [])
+    .filter((q) => qIds.has(q.id) && matchesFilter(q));
+
+  const pickerEntries = [
+    ...ritualsAvail.map((item) => ({ kind: 'ritual', item })),
+    ...questsAvail.map((item) => ({ kind: 'quest', item })),
+  ];
+
+  return `
+    <div class="day-picker-controls">
+      <input id="day-picker-search" class="input" type="search" placeholder="Filter unscheduled tasks & ${escapeHtml(v.rituals.toLowerCase())}..." value="${escapeHtml(ui.dayPickerSearch)}" />
+      <div style="display:flex;gap:8px;align-items:center">
+        <select id="day-picker-realm" class="input">
+          ${realms
+            .map(
+              (r) => `<option value="${escapeHtml(r)}" ${ui.dayPickerRealm === r ? 'selected' : ''}>${r === 'ALL' ? `All ${escapeHtml(v.realms)}` : escapeHtml(r)}</option>`
+            )
+            .join('')}
+        </select>
+        <button class="btn btn-sm btn-primary" data-action="open-create" data-kind="quest" data-day-phase="morning">+ New</button>
+      </div>
+    </div>
+    ${
+      pickerEntries.length === 0
+        ? `<div class="empty-state">${
+            dayViz.availableCount === 0
+              ? `Everything active is already on today's timeline! Create a new task or focus on <strong>Up Next</strong>.`
+              : `No unscheduled items match your current filter.`
+          }</div>`
+        : `<div class="picker-list">
+            ${pickerEntries
+              .map(({ kind, item }) => {
+                const isRitual = kind === 'ritual';
+                const rMeta = isRitual ? derived.ritualMeta[item.id] : null;
+                return `
+                  <div class="picker-item">
+                    <div class="picker-item-head">
+                      <div>
+                        <div class="picker-item-title">${escapeHtml(item.title)}</div>
+                        <div class="timeline-card-meta">
+                          ${
+                            isRitual
+                              ? `<span class="tag">${escapeHtml(v.ritual)} · ${escapeHtml(derived.cadences[item.cadence]?.short || 'DAILY')}</span>${rMeta?.dueToday ? '<span class="tag up-next">DUE TODAY</span>' : ''}`
+                              : `<span class="tag">[${escapeHtml(item.rank)}] ${escapeHtml(item.realm || 'General')}</span>`
+                          }
+                        </div>
+                      </div>
+                    </div>
+                    <div class="picker-phase-btns">
+                      <button class="btn btn-xs" data-action="day-add" data-phase="morning" data-kind="${kind}" data-id="${escapeHtml(item.id)}">+ ☀ Morning</button>
+                      <button class="btn btn-xs" data-action="day-add" data-phase="afternoon" data-kind="${kind}" data-id="${escapeHtml(item.id)}">+ ◐ Afternoon</button>
+                      <button class="btn btn-xs" data-action="day-add" data-phase="evening" data-kind="${kind}" data-id="${escapeHtml(item.id)}">+ ☾ Evening</button>
+                    </div>
+                  </div>
+                `;
+              })
+              .join('')}
+          </div>`
+    }
+  `;
+}
+
+function renderDayVisualizer() {
+  const { state, derived } = ui.payload;
+  const v = derived.biome.vocab;
+  const dayViz = derived.dayVisualizer || {
+    phases: [],
+    totalCount: 0,
+    openCount: 0,
+    completedCount: 0,
+    completionPct: 0,
+    upNext: null,
+    hideCompleted: false,
+    availableCount: 0,
+  };
+
+  const questsById = new Map((state.quests || []).map((q) => [q.id, q]));
+  const ritualsById = new Map((state.rituals || []).map((r) => [r.id, r]));
+  const selected = getSelectedDayItem();
+
+  const phasePillsHtml = (dayViz.phases || [])
+    .map(
+      (p) => `<span class="day-phase-pill">${escapeHtml(p.icon)} ${escapeHtml(p.label)} <strong>${p.openCount}</strong>${p.doneCount ? ` (+${p.doneCount}✓)` : ''}</span>`
+    )
+    .join('');
+
+  const upNextHtml = dayViz.upNext
+    ? `<span class="day-up-next-banner">▶ UP NEXT: ${escapeHtml(dayViz.upNext.title)} (${escapeHtml(dayViz.upNext.phaseLabel)})</span>`
+    : dayViz.totalCount > 0
+    ? `<span class="tag done-tag">★ All planned tasks done for today!</span>`
+    : `<span class="tag">Plan empty — add tasks from the right panel</span>`;
+
+  const phasesHtml = (dayViz.phases || [])
+    .map((phase) => {
+      const visibleItems = dayViz.hideCompleted
+        ? phase.items.filter((e) => !e.completed)
+        : phase.items;
+
+      const listBody =
+        visibleItems.length === 0
+          ? `<div class="timeline-empty">${
+              phase.items.length > 0
+                ? `All ${escapeHtml(phase.label.toLowerCase())} tasks are completed and hidden. Drop a task here or click Show Done.`
+                : `No tasks in ${escapeHtml(phase.label)} yet. Drag a card here or add one.`
+            }</div>`
+          : visibleItems
+              .map((entry) => {
+                const item = entry.kind === 'ritual' ? ritualsById.get(entry.id) : questsById.get(entry.id);
+                return item ? renderDayTimelineCard(entry, item, derived, dayViz, selected) : '';
+              })
+              .join('');
+
+      return `
+        <section class="timeline-phase" data-day-drop-phase="${escapeHtml(phase.id)}">
+          <div class="timeline-phase-head">
+            <div class="timeline-phase-title">
+              <span class="timeline-phase-icon">${escapeHtml(phase.icon)}</span>
+              <span class="timeline-phase-name">${escapeHtml(phase.label)}</span>
+              <span class="tag">${phase.openCount} open${phase.doneCount ? ` · ${phase.doneCount} done` : ''}</span>
+              <span class="timeline-phase-hint">${escapeHtml(phase.hint)}</span>
+            </div>
+            <div class="timeline-phase-controls">
+              <button class="btn btn-xs" data-action="open-create" data-kind="quest" data-day-phase="${escapeHtml(phase.id)}">+ ${escapeHtml(v.quest)}</button>
+              <button class="btn btn-xs" data-action="open-create" data-kind="ritual" data-day-phase="${escapeHtml(phase.id)}">+ ${escapeHtml(v.ritual)}</button>
+            </div>
+          </div>
+          <div class="timeline-list">${listBody}</div>
+        </section>
+      `;
+    })
+    .join('');
+
+  let drawerContent = '';
+  if (ui.daySideTab === 'inspector') {
+    if (!selected) {
+      drawerContent = `<div class="empty-state">Select any task on today's timeline to view steps, notes, and actions.</div>`;
+    } else if (selected.kind === 'ritual') {
+      drawerContent = renderRitualInspector(selected.item, derived);
+    } else {
+      drawerContent = renderQuestInspector(selected.item, derived);
+    }
+  } else {
+    drawerContent = renderDayAddPicker(state, derived, dayViz);
+  }
+
+  return `
+    <section class="day-layout">
+      <div class="day-overview-card">
+        <div class="day-overview-top">
+          <div class="day-overview-title">
+            <h2>☀ Day Visualizer</h2>
+            ${upNextHtml}
+          </div>
+          <div class="day-overview-actions">
+            ${
+              dayViz.upNext
+                ? `<button class="btn btn-sm btn-primary" data-action="enter-arena" data-kind="${escapeHtml(dayViz.upNext.kind)}" data-id="${escapeHtml(dayViz.upNext.id)}">⚔ Focus Up Next</button>`
+                : ''
+            }
+            <button class="btn btn-sm ${dayViz.hideCompleted ? 'active' : ''}" data-action="day-toggle-hide-completed">
+              ${dayViz.hideCompleted ? `Show Done (${dayViz.completedCount})` : `Hide Done (${dayViz.completedCount})`}
+            </button>
+          </div>
+        </div>
+        <div class="day-phase-pills">${phasePillsHtml}</div>
+        <div class="day-progress-row">
+          <div class="bar-track">
+            <div class="bar-fill" style="width:${dayViz.completionPct}%;background:${dayViz.completionPct >= 100 && dayViz.totalCount > 0 ? 'var(--success)' : 'var(--xp-bar)'}"></div>
+          </div>
+          <span class="mono muted" style="font-size:0.82rem">${dayViz.completedCount}/${dayViz.totalCount} done (${dayViz.completionPct}%)</span>
+        </div>
+      </div>
+
+      <div class="day-grid">
+        <div class="day-timeline">${phasesHtml}</div>
+        <aside class="pane day-drawer">
+          <div class="pane-head">
+            <div class="tabs-row" style="margin:0">
+              <button class="tab-btn ${ui.daySideTab === 'add' ? 'active' : ''}" data-action="day-side-tab" data-tab="add">+ Add to Day (${dayViz.availableCount})</button>
+              <button class="tab-btn ${ui.daySideTab === 'inspector' ? 'active' : ''}" data-action="day-side-tab" data-tab="inspector">Inspector</button>
+            </div>
+          </div>
+          <div class="pane-body">${drawerContent}</div>
+        </aside>
+      </div>
+    </section>
+  `;
+}
+
+// ============================================================================
 // RENDERING: MODALS
 // ============================================================================
 
@@ -1765,7 +2148,7 @@ function renderModal() {
           </div>
           <div class="form-group" style="display:flex;align-items:center">
             <label style="display:flex;align-items:center;gap:8px;margin:0;cursor:pointer;color:var(--text)">
-              <input type="checkbox" name="inPouch" ${(isEdit ? Boolean(item.inPouch) : isCadenceDueTodayClient(item.cadence || 'daily')) ? 'checked' : ''} />
+              <input type="checkbox" name="inPouch" ${(isEdit ? Boolean(item.inPouch) : Boolean(m.dayPhase) || isCadenceDueTodayClient(item.cadence || 'daily')) ? 'checked' : ''} />
               Include in ${escapeHtml(v.pouch)} (auto-enabled when due)
             </label>
           </div>`
@@ -1790,6 +2173,7 @@ function renderModal() {
             </div>
           </div>`
         }
+        ${!isEdit && m.dayPhase ? `<div class="tag" style="margin-bottom:10px">☀ Will schedule into: <strong>${escapeHtml(m.dayPhase)}</strong></div>` : ''}
         <div class="form-group">
           <label for="f-steps">${isRitual ? "Checklist Sub-Tasks (one per line or comma-separated — one-time, won't repeat)" : 'Checklist Sub-Steps (one per line or comma-separated)'}</label>
           <textarea id="f-steps" class="input" name="steps" placeholder="Step 1&#10;Step 2">${escapeHtml(stepsText)}</textarea>
@@ -2091,9 +2475,10 @@ function render() {
     return;
   }
 
-  const layout = ui.payload.state?.hero?.layout || 'classic';
+  const layout = getActiveWebLayout();
   let bodyHtml = '';
-  if (layout === 'wartable') bodyHtml = renderWarTable();
+  if (layout === 'day') bodyHtml = renderDayVisualizer();
+  else if (layout === 'wartable') bodyHtml = renderWarTable();
   else if (layout === 'arena') bodyHtml = renderArena();
   else bodyHtml = renderClassicBoard();
 
@@ -2129,13 +2514,14 @@ async function handleRollFate() {
   render();
 }
 
-function openCreateModal(kind = 'quest', defaultRealm = null) {
+function openCreateModal(kind = 'quest', defaultRealm = null, dayPhase = null) {
   const fallbackRealm = ui.realmFilter !== 'ALL' ? ui.realmFilter : null;
   ui.modal = {
     type: 'create_edit',
     mode: 'create',
     kind,
     defaultRealm: defaultRealm || fallbackRealm,
+    dayPhase,
   };
   renderModal();
 }
@@ -2159,9 +2545,20 @@ document.addEventListener('click', async (e) => {
 
   // Prevent row selection click when clicking nested row action buttons
   if (
-    ['quest-toggle-pouch', 'quest-complete', 'quest-reopen', 'enter-arena', 'ritual-toggle-pouch', 'ritual-strike', 'ritual-complete', 'ritual-reset', 'quest-move-realm', 'open-edit'].includes(
-      action
-    )
+    [
+      'quest-toggle-pouch',
+      'quest-complete',
+      'quest-reopen',
+      'enter-arena',
+      'ritual-toggle-pouch',
+      'ritual-strike',
+      'ritual-complete',
+      'ritual-reset',
+      'quest-move-realm',
+      'open-edit',
+      'day-shift',
+      'day-remove',
+    ].includes(action)
   ) {
     e.stopPropagation();
   }
@@ -2205,6 +2602,42 @@ document.addEventListener('click', async (e) => {
       ui.warRow = Number(target.dataset.row) || 0;
       render();
       break;
+    case 'day-select':
+      ui.selectedDayTarget = { kind: target.dataset.kind, id: target.dataset.id };
+      render();
+      break;
+    case 'day-side-tab':
+      ui.daySideTab = target.dataset.tab === 'inspector' ? 'inspector' : 'add';
+      render();
+      break;
+    case 'day-add':
+      await runAction({
+        type: 'day_add_item',
+        kind: target.dataset.kind,
+        id: target.dataset.id,
+        phase: target.dataset.phase || 'morning',
+      });
+      ui.selectedDayTarget = { kind: target.dataset.kind, id: target.dataset.id };
+      render();
+      break;
+    case 'day-shift':
+      await runAction({
+        type: 'day_shift_item',
+        kind: target.dataset.kind,
+        id: target.dataset.id,
+        delta: Number(target.dataset.delta) || 1,
+      });
+      break;
+    case 'day-remove':
+      await runAction({
+        type: 'day_remove_item',
+        kind: target.dataset.kind,
+        id: target.dataset.id,
+      });
+      break;
+    case 'day-toggle-hide-completed':
+      await runAction({ type: 'day_toggle_hide_completed' });
+      break;
     case 'enter-arena': {
       const kind = target.dataset.kind;
       const id = target.dataset.id;
@@ -2213,7 +2646,11 @@ document.addEventListener('click', async (e) => {
       break;
     }
     case 'open-create':
-      openCreateModal(target.dataset.kind || 'quest', target.dataset.realm || null);
+      openCreateModal(
+        target.dataset.kind || 'quest',
+        target.dataset.realm || null,
+        target.dataset.dayPhase || null
+      );
       break;
     case 'switch-create-kind':
       if (ui.modal?.type === 'create_edit') {
@@ -2243,7 +2680,7 @@ document.addEventListener('click', async (e) => {
     case 'open-modal': {
       const modalType = target.dataset.modal;
       if (modalType === 'help') {
-        const layout = ui.payload?.state?.hero?.layout || 'classic';
+        const layout = getActiveWebLayout();
         ui.modal = { type: 'help', tab: layout === 'wartable' ? 1 : layout === 'arena' ? 2 : 0 };
       } else {
         ui.modal = { type: modalType };
@@ -2364,11 +2801,16 @@ document.addEventListener('click', async (e) => {
 });
 
 document.addEventListener('input', (e) => {
-  if (e.target.id === 'search-box') {
+  if (e.target.id === 'search-box' || e.target.id === 'day-picker-search') {
+    const targetId = e.target.id;
     const pos = e.target.selectionStart;
-    ui.searchQuery = e.target.value;
+    if (targetId === 'day-picker-search') {
+      ui.dayPickerSearch = e.target.value;
+    } else {
+      ui.searchQuery = e.target.value;
+    }
     render();
-    const restored = document.getElementById('search-box');
+    const restored = document.getElementById(targetId);
     if (restored) {
       restored.focus();
       if (typeof pos === 'number') restored.setSelectionRange(pos, pos);
@@ -2379,6 +2821,9 @@ document.addEventListener('input', (e) => {
 document.addEventListener('change', (e) => {
   if (e.target.id === 'sort-select') {
     ui.sortMode = e.target.value;
+    render();
+  } else if (e.target.id === 'day-picker-realm') {
+    ui.dayPickerRealm = e.target.value;
     render();
   } else if (e.target.id === 'arena-target-select') {
     const [kind, ...rest] = e.target.value.split(':');
@@ -2457,10 +2902,17 @@ document.addEventListener('submit', async (e) => {
         payload.notes = String(fd.get('notes') || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
       } else {
         payload.note = String(fd.get('note') || '').trim();
+        if (m.dayPhase) {
+          payload.dayPhase = m.dayPhase;
+          payload.inPouch = true;
+        }
       }
       ui.modal = null;
       const res = await runAction(payload);
-      if (res?.event?.ritualId) ui.selectedRitualId = res.event.ritualId;
+      if (res?.event?.ritualId) {
+        ui.selectedRitualId = res.event.ritualId;
+        if (m.dayPhase) ui.selectedDayTarget = { kind: 'ritual', id: res.event.ritualId };
+      }
     } else {
       const prevSteps = Array.isArray(m.item?.steps) ? [...m.item.steps] : [];
       const stepsValue = isEdit
@@ -2491,10 +2943,17 @@ document.addEventListener('submit', async (e) => {
         payload.notes = String(fd.get('notes') || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
       } else {
         payload.note = String(fd.get('note') || '').trim();
+        if (m.dayPhase) {
+          payload.dayPhase = m.dayPhase;
+          payload.inPouch = true;
+        }
       }
       ui.modal = null;
       const res = await runAction(payload);
-      if (res?.event?.questId) ui.selectedQuestId = res.event.questId;
+      if (res?.event?.questId) {
+        ui.selectedQuestId = res.event.questId;
+        if (m.dayPhase) ui.selectedDayTarget = { kind: 'quest', id: res.event.questId };
+      }
     }
     return;
   }
@@ -2534,15 +2993,63 @@ document.addEventListener('submit', async (e) => {
   }
 });
 
-// Drag & Drop for War Table Kanban
+function clearDayDragVisuals() {
+  document.querySelectorAll('.timeline-phase.phase-drag-over').forEach((el) => el.classList.remove('phase-drag-over'));
+  document.querySelectorAll('.timeline-card.drop-before, .timeline-card.drop-after, .timeline-card.is-dragging').forEach((el) => {
+    el.classList.remove('drop-before', 'drop-after', 'is-dragging');
+  });
+}
+
+// Drag & Drop for War Table Kanban and [F4] Day Visualizer (strictly isolated)
 document.addEventListener('dragstart', (e) => {
+  const dayCard = e.target.closest('[data-day-drag-id]');
+  if (dayCard) {
+    ui.dragQuestId = null;
+    ui.dayDrag = {
+      kind: dayCard.dataset.dayDragKind,
+      id: dayCard.dataset.dayDragId,
+    };
+    dayCard.classList.add('is-dragging');
+    e.dataTransfer?.setData('text/quest-day-item', `${ui.dayDrag.kind}:${ui.dayDrag.id}`);
+    return;
+  }
+
   const card = e.target.closest('[data-drag-quest]');
   if (!card) return;
+  ui.dayDrag = null;
   ui.dragQuestId = card.dataset.dragQuest;
   e.dataTransfer?.setData('text/plain', ui.dragQuestId);
 });
 
+document.addEventListener('dragend', () => {
+  ui.dayDrag = null;
+  ui.dragQuestId = null;
+  clearDayDragVisuals();
+  document.querySelectorAll('.drag-over').forEach((el) => el.classList.remove('drag-over'));
+});
+
 document.addEventListener('dragover', (e) => {
+  if (ui.dayDrag) {
+    const phaseEl = e.target.closest('[data-day-drop-phase]');
+    clearDayDragVisuals();
+    if (!phaseEl) return;
+    e.preventDefault();
+    phaseEl.classList.add('phase-drag-over');
+
+    const overCard = e.target.closest('[data-day-drag-id]');
+    if (overCard && phaseEl.contains(overCard)) {
+      const sameItem =
+        overCard.dataset.dayDragKind === ui.dayDrag.kind &&
+        overCard.dataset.dayDragId === ui.dayDrag.id;
+      if (!sameItem) {
+        const rect = overCard.getBoundingClientRect();
+        const isBefore = e.clientY < rect.top + rect.height / 2;
+        overCard.classList.add(isBefore ? 'drop-before' : 'drop-after');
+      }
+    }
+    return;
+  }
+
   const col = e.target.closest('[data-drop-realm]');
   if (!col || !col.dataset.dropRealm || !ui.dragQuestId) return;
   e.preventDefault();
@@ -2555,6 +3062,35 @@ document.addEventListener('dragleave', (e) => {
 });
 
 document.addEventListener('drop', async (e) => {
+  if (ui.dayDrag) {
+    const drag = ui.dayDrag;
+    const phaseEl = e.target.closest('[data-day-drop-phase]');
+    clearDayDragVisuals();
+    ui.dayDrag = null;
+    if (!phaseEl) return;
+    e.preventDefault();
+    const toPhase = phaseEl.dataset.dayDropPhase;
+    let toIndex = null;
+    const overCard = e.target.closest('[data-day-drag-id]');
+    if (overCard && phaseEl.contains(overCard)) {
+      const cardIndex = Number(overCard.dataset.dayCardIndex);
+      if (Number.isInteger(cardIndex)) {
+        const rect = overCard.getBoundingClientRect();
+        const isBefore = e.clientY < rect.top + rect.height / 2;
+        toIndex = isBefore ? cardIndex : cardIndex + 1;
+      }
+    }
+    ui.selectedDayTarget = { kind: drag.kind, id: drag.id };
+    await runAction({
+      type: 'day_move_item',
+      kind: drag.kind,
+      id: drag.id,
+      toPhase,
+      toIndex,
+    });
+    return;
+  }
+
   const col = e.target.closest('[data-drop-realm]');
   if (!col) return;
   col.classList.remove('drag-over');
@@ -2616,10 +3152,52 @@ document.addEventListener('keydown', async (e) => {
     await runAction({ type: 'set_layout', layout: 'arena' });
     return;
   }
+  if (e.key === 'F4') {
+    e.preventDefault();
+    await runAction({ type: 'set_layout', layout: 'day' });
+    return;
+  }
 
-  const layout = ui.payload.state?.hero?.layout || 'classic';
+  const layout = getActiveWebLayout();
 
-  if (layout === 'wartable') {
+  if (layout === 'day') {
+    const entries = getDayTimelineEntries(false);
+    const cur = getSelectedDayItem();
+    if (e.key === '[' || (e.shiftKey && e.key === 'ArrowUp')) {
+      e.preventDefault();
+      if (cur) {
+        await runAction({ type: 'day_shift_item', kind: cur.kind, id: cur.item.id, delta: -1 });
+      }
+      return;
+    }
+    if (e.key === ']' || (e.shiftKey && e.key === 'ArrowDown')) {
+      e.preventDefault();
+      if (cur) {
+        await runAction({ type: 'day_shift_item', kind: cur.kind, id: cur.item.id, delta: 1 });
+      }
+      return;
+    }
+    if (e.key === 'ArrowUp' || e.key === 'k') {
+      e.preventDefault();
+      if (entries.length > 0) {
+        const curIdx = cur ? entries.findIndex((x) => x.kind === cur.kind && x.id === cur.item.id) : 0;
+        const next = entries[Math.max(0, curIdx - 1)];
+        if (next) ui.selectedDayTarget = { kind: next.kind, id: next.id };
+        render();
+      }
+      return;
+    }
+    if (e.key === 'ArrowDown' || e.key === 'j') {
+      e.preventDefault();
+      if (entries.length > 0) {
+        const curIdx = cur ? entries.findIndex((x) => x.kind === cur.kind && x.id === cur.item.id) : -1;
+        const next = entries[Math.min(entries.length - 1, curIdx + 1)];
+        if (next) ui.selectedDayTarget = { kind: next.kind, id: next.id };
+        render();
+      }
+      return;
+    }
+  } else if (layout === 'wartable') {
     const cols = buildWarTableColumns();
     const curCol = cols[ui.warCol];
     if (e.key === 'ArrowLeft' || e.key === 'h') {
@@ -2837,7 +3415,7 @@ document.addEventListener('keydown', async (e) => {
     await handleRollFate();
   } else if (e.key === 'n') {
     const isRit = (layout === 'classic' && ui.viewTab === 'rituals') || (layout === 'wartable' && ui.warCol === 0);
-    openCreateModal(isRit ? 'ritual' : 'quest');
+    openCreateModal(isRit ? 'ritual' : 'quest', null, layout === 'day' ? 'morning' : null);
   } else if (e.key === 'P') {
     ui.modal = { type: 'ritual_presets' };
     renderModal();

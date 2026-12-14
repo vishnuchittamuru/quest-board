@@ -59,6 +59,7 @@ cd quest-board
 ```
 
 - Both the Terminal TUI/CLI and Web UI read and write the same `.quest-vault.enc.json` file, so quests, Daily Rituals, XP, Gold, Biomes, Relics, and Tavern Leave stay in sync.
+- **Web-only `[F4] Day` Visualizer**: Plan your day across **Morning (`☀`) → Afternoon (`◐`) → Evening (`☾`)** on a vertical orderable timeline (drag-and-drop cards, `▲`/`▼` buttons, `[`/`]` or `Shift+↑/↓` hotkeys, **UP NEXT** highlight, in-place completion progress, and two-way sync with Today's List).
 - Switching between the two: unlock in the browser with your existing passphrase (or create a new vault if starting fresh). The Web UI automatically checks `.quest-vault.enc.json` for external CLI/TUI changes when you return to the tab or click **Sync** (avoid running interactive TUI edits and Web UI edits simultaneously).
 
 ---
