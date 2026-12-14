@@ -299,8 +299,8 @@ function getMondayKey(dateKey) {
 // REPEATING ITEMS (DAILY RITUALS & RECURRING QUESTS)
 // ============================================================================
 
-export function createStarterRituals() {
-  const now = new Date().toISOString();
+export function createStarterRituals(nowDate = new Date()) {
+  const now = nowDate.toISOString();
   return [
     {
       id: 'rit-hydrate',
@@ -310,12 +310,16 @@ export function createStarterRituals() {
       progressCount: 0,
       completedToday: false,
       lastCompletedDate: null,
+      inPouch: isRitualDueToday({ cadence: 'daily' }, nowDate),
       rank: 'C',
       realm: 'Homestead',
       streak: 0,
       bestStreak: 0,
       totalCompletions: 0,
       createdAt: now,
+      steps: [],
+      combatLog: [],
+      todayLedger: null,
       notes: ['8 glasses a day keeps fatigue away. Press [Space] or [c] to log each glass!'],
     },
     {
@@ -326,12 +330,16 @@ export function createStarterRituals() {
       progressCount: 0,
       completedToday: false,
       lastCompletedDate: null,
+      inPouch: isRitualDueToday({ cadence: 'daily' }, nowDate),
       rank: 'B',
       realm: 'Main Campaign',
       streak: 0,
       bestStreak: 0,
       totalCompletions: 0,
       createdAt: now,
+      steps: [],
+      combatLog: [],
+      todayLedger: null,
       notes: ['30 minutes of strength, cardio, or stretching.'],
     },
     {
@@ -342,12 +350,16 @@ export function createStarterRituals() {
       progressCount: 0,
       completedToday: false,
       lastCompletedDate: null,
+      inPouch: isRitualDueToday({ cadence: 'daily' }, nowDate),
       rank: 'C',
       realm: 'Homestead',
       streak: 0,
       bestStreak: 0,
       totalCompletions: 0,
       createdAt: now,
+      steps: [],
+      combatLog: [],
+      todayLedger: null,
       notes: ['Reset your desk, kitchen, or room before clutter builds.'],
     },
     {
@@ -358,12 +370,16 @@ export function createStarterRituals() {
       progressCount: 0,
       completedToday: false,
       lastCompletedDate: null,
+      inPouch: isRitualDueToday({ cadence: 'weekdays' }, nowDate),
       rank: 'B',
       realm: 'Arcane Study',
       streak: 0,
       bestStreak: 0,
       totalCompletions: 0,
       createdAt: now,
+      steps: [],
+      combatLog: [],
+      todayLedger: null,
       notes: ['Read, practice, or study without distractions.'],
     },
   ];
@@ -449,6 +465,109 @@ function advanceHeroStreakOnActivity(state, today = getLocalDateKey()) {
   }
 }
 
+function ensureRitualLedger(ritual) {
+  if (!ritual.todayLedger || typeof ritual.todayLedger !== 'object') {
+    ritual.todayLedger = {
+      xp: 0,
+      gold: 0,
+      focusRounds: 0,
+      crits: 0,
+      completedGrant: false,
+      prevStreak: ritual.streak || 0,
+      prevBestStreak: ritual.bestStreak || 0,
+      prevLastCompletedDate: ritual.lastCompletedDate || null,
+      chestClaimedByThis: false,
+      droppedRelicId: null,
+      fullClearClaimedByThis: false,
+    };
+  }
+  return ritual.todayLedger;
+}
+
+export function recordRitualFocusRound(state, ritual, reward) {
+  if (!ritual || !reward) return null;
+  const ledger = ensureRitualLedger(ritual);
+  ledger.xp += Math.max(0, Math.round(reward.finalXp || 0));
+  ledger.gold += Math.max(0, Math.round(reward.finalGold || 0));
+  ledger.focusRounds = (ledger.focusRounds || 0) + 1;
+  return ledger;
+}
+
+export function hasRitualResettableProgress(ritual) {
+  if (!ritual) return false;
+  return Boolean(
+    ritual.completedToday ||
+      (ritual.progressCount || 0) > 0 ||
+      (ritual.todayLedger?.xp || 0) > 0 ||
+      (ritual.todayLedger?.focusRounds || 0) > 0 ||
+      (Array.isArray(ritual.steps) && ritual.steps.some((s) => s.done))
+  );
+}
+
+export function computeRitualProgressPct(ritual) {
+  if (!ritual) return 0;
+  if (ritual.completedToday) return 100;
+  const target = Math.max(1, ritual.targetCount || 1);
+  const doneCharges = Math.min(target, ritual.progressCount || 0);
+  const steps = Array.isArray(ritual.steps) ? ritual.steps : [];
+  const doneSteps = steps.filter((s) => s.done).length;
+  if (steps.length > 0 && target === 1) {
+    return Math.round((doneSteps / steps.length) * 100);
+  }
+  if (steps.length > 0 && target > 1) {
+    return Math.round(((doneCharges + doneSteps) / (target + steps.length)) * 100);
+  }
+  return Math.round((doneCharges / target) * 100);
+}
+
+export function toggleRitualStep(state, ritual, stepIndex, date = new Date()) {
+  if (!ritual || !Array.isArray(ritual.steps)) return null;
+  const idx = Number(stepIndex);
+  if (!Number.isInteger(idx) || idx < 0 || idx >= ritual.steps.length) return null;
+
+  const step = ritual.steps[idx];
+  step.done = !step.done;
+
+  if (step.done) {
+    const isCrit = Math.random() < 0.35;
+    const chipXp = (isCrit ? 15 : 8) + (hasRelic(state.hero, 'featherquill_blade') ? 5 : 0);
+    const chipGold = isCrit ? 4 : 2;
+    if (isCrit) state.hero.critsLanded = (state.hero.critsLanded || 0) + 1;
+    const reward = awardXpAndGold(state, chipXp, chipGold, date);
+    step.awardedXp = reward.finalXp;
+    step.awardedGold = reward.finalGold;
+    step.wasCrit = isCrit;
+
+    const ledger = ensureRitualLedger(ritual);
+    ledger.xp += reward.finalXp;
+    ledger.gold += reward.finalGold;
+    if (isCrit) ledger.crits = (ledger.crits || 0) + 1;
+
+    return { done: true, step, isCrit, ...reward };
+  }
+
+  const revokedXp = step.awardedXp || 0;
+  const revokedGold = step.awardedGold || 0;
+  if (revokedXp > 0 || revokedGold > 0) {
+    revokeXpAndGold(state, revokedXp, revokedGold);
+  }
+  if (ritual.todayLedger) {
+    ritual.todayLedger.xp = Math.max(0, (ritual.todayLedger.xp || 0) - revokedXp);
+    ritual.todayLedger.gold = Math.max(0, (ritual.todayLedger.gold || 0) - revokedGold);
+    if (step.wasCrit) {
+      ritual.todayLedger.crits = Math.max(0, (ritual.todayLedger.crits || 0) - 1);
+    }
+  }
+  if (step.wasCrit && (state.hero.critsLanded || 0) > 0) {
+    state.hero.critsLanded -= 1;
+  }
+  delete step.awardedXp;
+  delete step.awardedGold;
+  delete step.wasCrit;
+
+  return { done: false, step, revokedXp, revokedGold };
+}
+
 export function strikeRitual(state, ritual, date = new Date()) {
   if (!ritual) return null;
   const target = Math.max(1, ritual.targetCount || 1);
@@ -456,11 +575,14 @@ export function strikeRitual(state, ritual, date = new Date()) {
     return { alreadyDone: true, progressCount: target, targetCount: target };
   }
 
+  const ledger = ensureRitualLedger(ritual);
   ritual.progressCount = (ritual.progressCount || 0) + 1;
 
   // Partial step on multi-charge ritual (e.g., glass 3 of 8)
   if (ritual.progressCount < target) {
-    const chip = awardXpAndGold(state, 6, 2);
+    const chip = awardXpAndGold(state, 6, 2, date);
+    ledger.xp += chip.finalXp;
+    ledger.gold += chip.finalGold;
     return {
       completed: false,
       progressCount: ritual.progressCount,
@@ -472,6 +594,14 @@ export function strikeRitual(state, ritual, date = new Date()) {
     };
   }
 
+  // Snapshot pre-completion streak state before incrementing
+  if (!ledger.completedGrant) {
+    ledger.prevStreak = ritual.streak || 0;
+    ledger.prevBestStreak = ritual.bestStreak || 0;
+    ledger.prevLastCompletedDate = ritual.lastCompletedDate || null;
+    ledger.completedGrant = true;
+  }
+
   // Ritual fully completed for today!
   const today = getLocalDateKey(date);
   ritual.progressCount = target;
@@ -480,6 +610,11 @@ export function strikeRitual(state, ritual, date = new Date()) {
   ritual.streak = (ritual.streak || 0) + 1;
   if (ritual.streak > (ritual.bestStreak || 0)) ritual.bestStreak = ritual.streak;
   ritual.totalCompletions = (ritual.totalCompletions || 0) + 1;
+  if (Array.isArray(ritual.steps)) {
+    ritual.steps.forEach((s) => {
+      s.done = true;
+    });
+  }
 
   advanceHeroStreakOnActivity(state, today);
   state.hero.completedToday = (state.hero.completedToday || 0) + 1;
@@ -500,12 +635,31 @@ export function strikeRitual(state, ritual, date = new Date()) {
   if (comm.target > 0 && comm.completedCount >= comm.target && !state.hero.commissionChestClaimedToday) {
     state.hero.commissionChestClaimedToday = true;
     chestOpened = true;
+    ledger.chestClaimedByThis = true;
     baseXp += 60;
     baseGold += 30 + (hasRelic(state.hero, 'harvest_lantern') ? 5 : 0);
     chestDrop = rollForLootDrop(state, { rank: 'A', bountyMultiplier: 1.5 }, false, date);
+    if (chestDrop) {
+      ledger.droppedRelicId = chestDrop.id;
+    }
+  }
+
+  // Check Today's List Full-Clear Combo
+  const remainingPouchQuests = (state.quests || []).filter((q) => q.status === 'open' && q.inPouch);
+  const remainingPouchRituals = (state.rituals || []).filter((r) => r.inPouch && !r.completedToday);
+  let fullClearTriggered = false;
+  if (ritual.inPouch && remainingPouchQuests.length === 0 && remainingPouchRituals.length === 0 && !state.hero.pouchClearedToday) {
+    state.hero.pouchClearedToday = true;
+    fullClearTriggered = true;
+    ledger.fullClearClaimedByThis = true;
+    baseXp += 75 + (hasRelic(state.hero, 'lantern_of_dawn') ? 20 : 0);
+    baseGold += 25 + (hasRelic(state.hero, 'coin_of_fortune') ? 10 : 0);
   }
 
   const reward = awardXpAndGold(state, baseXp, baseGold, date);
+  ledger.xp += reward.finalXp;
+  ledger.gold += reward.finalGold;
+
   return {
     completed: true,
     progressCount: target,
@@ -513,14 +667,59 @@ export function strikeRitual(state, ritual, date = new Date()) {
     mastery,
     chestOpened,
     chestDrop,
+    fullClearTriggered,
     ...reward,
   };
 }
 
-export function resetRitualProgress(ritual) {
-  if (!ritual) return;
+export function resetRitualProgress(ritual, state = null) {
+  if (!ritual) return { revokedXp: 0, revokedGold: 0, focusRounds: 0 };
+  const ledger = ritual.todayLedger;
+  let revokedXp = 0;
+  let revokedGold = 0;
+  const focusRounds = ledger?.focusRounds || 0;
+
+  if (state && ledger) {
+    const rev = revokeXpAndGold(state, ledger.xp || 0, ledger.gold || 0);
+    revokedXp = rev.revokedXp;
+    revokedGold = rev.revokedGold;
+
+    if (ledger.crits && (state.hero.critsLanded || 0) > 0) {
+      state.hero.critsLanded = Math.max(0, state.hero.critsLanded - ledger.crits);
+    }
+    if (ledger.completedGrant) {
+      ritual.streak = ledger.prevStreak ?? Math.max(0, (ritual.streak || 1) - 1);
+      ritual.bestStreak = ledger.prevBestStreak ?? (ritual.bestStreak || 0);
+      ritual.lastCompletedDate = ledger.prevLastCompletedDate ?? null;
+      ritual.totalCompletions = Math.max(0, (ritual.totalCompletions || 1) - 1);
+      state.hero.completedToday = Math.max(0, (state.hero.completedToday || 1) - 1);
+      state.hero.totalCompleted = Math.max(0, (state.hero.totalCompleted || 1) - 1);
+    }
+    if (ledger.chestClaimedByThis) {
+      state.hero.commissionChestClaimedToday = false;
+      if (ledger.droppedRelicId && Array.isArray(state.hero.relics)) {
+        const idx = state.hero.relics.lastIndexOf(ledger.droppedRelicId);
+        if (idx >= 0) state.hero.relics.splice(idx, 1);
+      }
+    }
+    if (ledger.fullClearClaimedByThis) {
+      state.hero.pouchClearedToday = false;
+    }
+  }
+
   ritual.progressCount = 0;
   ritual.completedToday = false;
+  ritual.todayLedger = null;
+  if (Array.isArray(ritual.steps)) {
+    for (const s of ritual.steps) {
+      s.done = false;
+      delete s.awardedXp;
+      delete s.awardedGold;
+      delete s.wasCrit;
+    }
+  }
+
+  return { revokedXp, revokedGold, focusRounds };
 }
 
 export function cycleQuestRecurrence(quest) {
@@ -543,7 +742,7 @@ const LEGACY_THEME_MAP = {
   runeforge: 'crt',
 };
 
-export function migrateState(state) {
+export function migrateState(state, now = new Date()) {
   if (!state.hero) state.hero = {};
   const hero = state.hero;
 
@@ -579,7 +778,15 @@ export function migrateState(state) {
   }
 
   if (!Array.isArray(state.rituals)) {
-    state.rituals = createStarterRituals();
+    state.rituals = createStarterRituals(now);
+  }
+  for (const r of state.rituals) {
+    if (!Array.isArray(r.steps)) r.steps = [];
+    if (!Array.isArray(r.notes)) r.notes = [];
+    if (!Array.isArray(r.combatLog)) r.combatLog = [];
+    if (r.inPouch === undefined) {
+      r.inPouch = isRitualDueToday(r, now) && !r.completedToday;
+    }
   }
 
   state.version = 3;
@@ -602,7 +809,7 @@ function shouldQuestRespawnToday(quest, todayKey) {
 }
 
 export function reconcileDailyState(state, now = new Date()) {
-  migrateState(state);
+  migrateState(state, now);
   const today = getLocalDateKey(now);
   const hero = state.hero;
 
@@ -654,6 +861,10 @@ export function reconcileDailyState(state, now = new Date()) {
             if (!protectedGap) r.streak = 0;
           }
         }
+        // Clear previous day's reward ledger and drop completed non-repeating sub-tasks
+        r.todayLedger = null;
+        r.steps = Array.isArray(r.steps) ? r.steps.filter((s) => !s.done) : [];
+
         // Reset daily checkoff (weekly rituals stay marked done until next Monday)
         if (r.cadence === 'weekly') {
           r.completedToday = Boolean(r.lastCompletedDate && getMondayKey(r.lastCompletedDate) === getMondayKey(today));
@@ -662,6 +873,7 @@ export function reconcileDailyState(state, now = new Date()) {
           r.completedToday = false;
           r.progressCount = 0;
         }
+        r.inPouch = isRitualDueToday(r, now) && !r.completedToday;
       }
 
       // Respawn any recurring board quests whose cadence elapsed
@@ -890,6 +1102,23 @@ export function awardXpAndGold(state, rawXp, rawGold, date = new Date()) {
   return { finalXp, finalGold, leveledUp, newLevel: hero.level };
 }
 
+export function revokeXpAndGold(state, rawXp = 0, rawGold = 0) {
+  const hero = state?.hero;
+  if (!hero) return { revokedXp: 0, revokedGold: 0, newLevel: 1 };
+  const xpDelta = Math.max(0, Math.round(rawXp || 0));
+  const goldDelta = Math.max(0, Math.round(rawGold || 0));
+
+  hero.xp = (hero.xp || 0) - xpDelta;
+  while (hero.xp < 0 && (hero.level || 1) > 1) {
+    hero.level -= 1;
+    hero.xp += xpRequiredForLevel(hero.level);
+  }
+  hero.xp = Math.max(0, hero.xp);
+  hero.gold = Math.max(0, (hero.gold || 0) - goldDelta);
+
+  return { revokedXp: xpDelta, revokedGold: goldDelta, newLevel: hero.level };
+}
+
 export function rollForLootDrop(state, quest, forceGuaranteed = false, date = new Date()) {
   const hero = state.hero;
   const rankMeta = RANKS[quest.rank] || RANKS.C;
@@ -957,8 +1186,9 @@ export function completeQuest(state, quest, date = new Date()) {
   }
 
   const remainingPouch = state.quests.filter((q) => q.status === 'open' && q.inPouch);
+  const remainingPouchRituals = (state.rituals || []).filter((r) => r.inPouch && !r.completedToday);
   let fullClearTriggered = false;
-  if (quest.inPouch && remainingPouch.length === 0 && !hero.pouchClearedToday) {
+  if (quest.inPouch && remainingPouch.length === 0 && remainingPouchRituals.length === 0 && !hero.pouchClearedToday) {
     hero.pouchClearedToday = true;
     fullClearTriggered = true;
     baseXp += 75 + (hasRelic(hero, 'lantern_of_dawn') ? 20 : 0);
@@ -1000,6 +1230,8 @@ export function generateGuildmasterSpeech(state, now = new Date()) {
   const v = biome.vocab;
   const openQuests = state.quests.filter((q) => q.status === 'open');
   const pouchQuests = openQuests.filter((q) => q.inPouch);
+  const pouchRituals = (state.rituals || []).filter((r) => r.inPouch && !r.completedToday);
+  const pouchTotal = pouchQuests.length + pouchRituals.length;
   const comm = getCommissionStatus(state, now);
 
   if (biome.isPlain) {
@@ -1024,7 +1256,7 @@ export function generateGuildmasterSpeech(state, now = new Date()) {
       };
     }
 
-    if (pouchQuests.length === 0 && openQuests.length > 0) {
+    if (pouchTotal === 0 && openQuests.length > 0) {
       return {
         mood: 'tease',
         line: `${v.pouch} is empty. Press [Space] to pick tasks for today, or [d] for a ${v.fate}.`,
@@ -1043,7 +1275,7 @@ export function generateGuildmasterSpeech(state, now = new Date()) {
     const tod = hour < 12 ? 'morning' : hour < 18 ? 'afternoon' : 'evening';
     return {
       mood: 'idle',
-      line: `Good ${tod}! ${pouchQuests.length} in ${v.pouch}, ${comm.completedCount}/${comm.target} ${v.rituals}, ${hero.streak}d streak.`,
+      line: `Good ${tod}! ${pouchTotal} in ${v.pouch}, ${comm.completedCount}/${comm.target} ${v.rituals}, ${hero.streak}d streak.`,
     };
   }
 
@@ -1068,7 +1300,7 @@ export function generateGuildmasterSpeech(state, now = new Date()) {
     };
   }
 
-  if (pouchQuests.length === 0 && openQuests.length > 0) {
+  if (pouchTotal === 0 && openQuests.length > 0) {
     return {
       mood: 'tease',
       line: `"Your ${v.pouch} is empty! Pick ${v.quests.toLowerCase()} with [Space], or press [d] for ${v.fate}!"`,
@@ -1089,6 +1321,6 @@ export function generateGuildmasterSpeech(state, now = new Date()) {
 
   return {
     mood: 'idle',
-    line: `"${greeting} ${pouchQuests.length} in ${v.pouch}, ${comm.completedCount}/${comm.target} ${v.rituals}, ${hero.streak}d streak."`,
+    line: `"${greeting} ${pouchTotal} in ${v.pouch}, ${comm.completedCount}/${comm.target} ${v.rituals}, ${hero.streak}d streak."`,
   };
 }

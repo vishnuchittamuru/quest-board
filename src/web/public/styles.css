@@ -800,6 +800,28 @@ textarea.input {
   gap: 5px;
 }
 
+.step-row {
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+}
+
+.step-row .step-item {
+  flex: 1;
+  width: auto;
+}
+
+.list-section-divider {
+  padding: 6px 14px;
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: var(--muted);
+  background: rgba(0, 0, 0, 0.14);
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  letter-spacing: 0.03em;
+}
+
 .step-item {
   display: flex;
   align-items: center;

@@ -187,13 +187,14 @@ export function renderWarTableLayout(screen, tui, palette, biome) {
         const cad = CADENCES[item.cadence]?.short || 'DAILY';
         const icon = item.completedToday ? '✔' : due ? '⟳' : '·';
         let lx = cx + 2;
+        lx = screen.put(lx, cardY + 1, item.inPouch ? '★' : ' ', { fg: palette.gold, bg: cardBg });
         lx = screen.put(lx, cardY + 1, `${icon} `, {
           fg: item.completedToday ? '#80ed99' : palette.ritual,
           bg: cardBg,
           bold: true,
         });
         const cadW = cad.length + 1;
-        screen.text(lx, cardY + 1, item.title, { fg: palette.text, bg: cardBg, bold: isSelected }, Math.max(6, cardW - 5 - cadW));
+        screen.text(lx, cardY + 1, item.title, { fg: palette.text, bg: cardBg, bold: isSelected }, Math.max(6, cardW - 6 - cadW));
         screen.text(cx + cardW - cad.length, cardY + 1, cad, { fg: palette.accent, bg: cardBg }, cad.length);
 
         const charge = renderChargeBar(item.progressCount, item.targetCount, 6);

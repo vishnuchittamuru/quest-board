@@ -44,6 +44,8 @@ import {
   completeQuest,
   strikeRitual,
   resetRitualProgress,
+  toggleRitualStep,
+  recordRitualFocusRound,
   cycleQuestRecurrence,
   isRitualDueToday,
   renderChargeBar,
@@ -343,6 +345,33 @@ class QuestBoardTUI {
     return list;
   }
 
+  getPouchItems() {
+    let rituals = (this.state.rituals || []).filter((r) => Boolean(r.inPouch) && !r.completedToday);
+    let quests = this.state.quests.filter((q) => q.status === 'open' && Boolean(q.inPouch));
+    if (this.realmFilter !== 'ALL') {
+      rituals = rituals.filter((r) => r.realm === this.realmFilter);
+      quests = quests.filter((q) => q.realm === this.realmFilter);
+    }
+    rituals.sort((a, b) => {
+      const aDue = isRitualDueToday(a) ? 0 : 1;
+      const bDue = isRitualDueToday(b) ? 0 : 1;
+      if (aDue !== bDue) return aDue - bDue;
+      return (b.streak || 0) - (a.streak || 0);
+    });
+    quests.sort((a, b) => {
+      if (this.sortMode === 'hp') return computeQuestHp(a).pct - computeQuestHp(b).pct;
+      if (this.sortMode === 'newest') return new Date(b.createdAt || 0) - new Date(a.createdAt || 0);
+      const rA = (RANKS[a.rank] || RANKS.C).order;
+      const rB = (RANKS[b.rank] || RANKS.C).order;
+      if (rA !== rB) return rA - rB;
+      return new Date(b.createdAt || 0) - new Date(a.createdAt || 0);
+    });
+    return [
+      ...rituals.map((item) => ({ kind: 'ritual', item })),
+      ...quests.map((item) => ({ kind: 'quest', item })),
+    ];
+  }
+
   getSelectedQuest() {
     const list = this.getFilteredQuests();
     this.selectedIndex = Math.max(0, Math.min(this.selectedIndex, Math.max(0, list.length - 1)));
@@ -373,6 +402,12 @@ class QuestBoardTUI {
     if (this.viewTab === 'rituals') {
       const r = this.getSelectedRitual();
       return r ? { kind: 'ritual', item: r } : null;
+    }
+    if (this.viewTab === 'pouch') {
+      const pouchItems = this.getPouchItems();
+      if (pouchItems.length === 0) return null;
+      this.selectedIndex = Math.max(0, Math.min(this.selectedIndex, pouchItems.length - 1));
+      return pouchItems[this.selectedIndex] || null;
     }
     const q = this.getSelectedQuest();
     return q ? { kind: 'quest', item: q } : null;
@@ -601,7 +636,15 @@ class QuestBoardTUI {
         const rank = RANK_KEYS.includes(rankIn) ? rankIn : 'C';
         const defaultRealm = this.realmFilter !== 'ALL' ? this.realmFilter : 'Homestead';
         const realm = await this.promptRealmSelection(`  5. ${v.realm} (Task Group)`, defaultRealm);
-        const note = await promptLine(biome.isPlain ? '  6. Note (optional)' : '  6. Note / Cue (optional)', '', p);
+        const stepsRaw = await promptLine('  6. One-time Sub-Tasks (comma-separated, optional)', '', p);
+        const steps = stepsRaw
+          ? stepsRaw.split(',').map((s) => s.trim()).filter(Boolean).map((text) => ({ text, done: false }))
+          : [];
+        const note = await promptLine(biome.isPlain ? '  7. Note (optional)' : '  7. Note / Cue (optional)', '', p);
+        const defaultPick = isRitualDueToday({ cadence }) ? 'Y' : 'n';
+        const pickAns = (
+          await promptLine(`  8. Add to Today's ${v.pouch}? [Y/n]`, defaultPick, p)
+        ).toLowerCase();
 
         this.state.rituals.unshift({
           id: 'rit-' + crypto.randomBytes(4).toString('hex'),
@@ -611,12 +654,16 @@ class QuestBoardTUI {
           progressCount: 0,
           completedToday: false,
           lastCompletedDate: null,
+          inPouch: pickAns !== 'n',
           rank,
           realm,
           streak: 0,
           bestStreak: 0,
           totalCompletions: 0,
           createdAt: new Date().toISOString(),
+          steps,
+          combatLog: [],
+          todayLedger: null,
           notes: note ? [note] : [],
         });
         this.selectedRitualIndex = 0;
@@ -693,6 +740,9 @@ class QuestBoardTUI {
         const cStr = await promptLine('  4. Daily Target Count', String(item.targetCount || 1), p);
         item.targetCount = Math.max(1, Math.min(30, parseInt(cStr, 10) || 1));
         item.cadence = await this.promptCadenceSelection('  5. Repeat Cadence', item.cadence || 'daily', false);
+        const curInPouch = item.inPouch ? 'Y' : 'n';
+        const pickAns = (await promptLine(`  6. In Today's ${v.pouch} (Today's List)? [Y/n]`, curInPouch, p)).toLowerCase();
+        item.inPouch = pickAns !== 'n';
       } else {
         item.recurrence = await this.promptCadenceSelection('  4. Repeat Cadence', item.recurrence || 'none', true);
         const curInPouch = item.inPouch ? 'Y' : 'n';
@@ -705,20 +755,21 @@ class QuestBoardTUI {
 
   async addSubStepWizard() {
     const focused = this.getFocusedItem();
-    if (!focused || focused.kind !== 'quest' || focused.item.status === 'done') return;
-    const quest = focused.item;
+    if (!focused || (focused.kind === 'quest' && focused.item.status === 'done')) return;
+    const item = focused.item;
     await this.withPromptMode(async () => {
       const biome = getBiome(this.state);
       const v = biome.vocab;
       const p = biome.palette;
+      const kindLabel = focused.kind === 'ritual' ? v.ritual.toUpperCase() : v.quest.toUpperCase();
       this.printWizardHeader(
-        biome.isPlain ? `ADD CHECKLIST STEP TO ${v.quest.toUpperCase()}` : `ADD SUB-STEP TO ${v.quest.toUpperCase()}`,
-        quest.title
+        biome.isPlain ? `ADD CHECKLIST STEP TO ${kindLabel}` : `ADD SUB-STEP TO ${kindLabel}`,
+        item.title
       );
       const text = await promptLine('  New Sub-Step (blank to cancel)', '', p);
       if (text) {
-        if (!quest.steps) quest.steps = [];
-        quest.steps.push({ text, done: false });
+        if (!Array.isArray(item.steps)) item.steps = [];
+        item.steps.push({ text, done: false });
         this.setCombatBanner(biome.isPlain ? `Added step '${text}'.` : `"Added objective '${text}'!"`, 'idle');
       }
     });
@@ -835,7 +886,35 @@ class QuestBoardTUI {
 
   handleStrikeSubStep(stepIdx) {
     const focused = this.getFocusedItem();
-    if (!focused || focused.kind !== 'quest' || focused.item.status === 'done') return;
+    if (!focused) return;
+    if (focused.kind === 'ritual') {
+      const r = focused.item;
+      if (!r.steps || !r.steps[stepIdx]) return;
+      const biome = getBiome(this.state);
+      const res = toggleRitualStep(this.state, r, stepIdx);
+      if (!res) return;
+      if (res.done) {
+        this.pushArenaLog(r, `${biome.isPlain ? 'SUB-TASK DONE' : res.isCrit ? 'CRIT!' : 'HIT'} ${res.step.text} (+${res.finalXp} XP)`);
+        this.setCombatBanner(
+          biome.isPlain
+            ? `✔ Completed sub-task '${res.step.text}' (+${res.finalXp} XP).`
+            : `${res.isCrit ? '★ CRITICAL! ' : '► '}'${res.step.text}' (+${res.finalXp} XP)!`,
+          'crit'
+        );
+      } else {
+        if (res.revokedXp > 0) {
+          this.pushArenaLog(r, `SUB-TASK UNCHECKED ${res.step.text} (-${res.revokedXp} XP)`);
+        }
+        this.setCombatBanner(
+          `Re-opened sub-task '${res.step.text}'${res.revokedXp ? ` (-${res.revokedXp} XP)` : ''}.`,
+          'idle'
+        );
+      }
+      this.save();
+      this.render();
+      return;
+    }
+    if (focused.kind !== 'quest' || focused.item.status === 'done') return;
     const quest = focused.item;
     if (!quest.steps || !quest.steps[stepIdx]) return;
 
@@ -1004,6 +1083,9 @@ class QuestBoardTUI {
     const bonus = (season?.focusBonus || 0) + (hasRelic(this.state.hero, 'firefly_jar') ? 10 : 0);
     const reward = awardXpAndGold(this.state, 25 + bonus, 8);
     if (target) {
+      if (target.kind === 'ritual') {
+        recordRitualFocusRound(this.state, target.item, reward);
+      }
       this.pushArenaLog(target.item, `Focus Round ${this.focus.round} complete (+${reward.finalXp} XP)`);
     }
     this.focus.running = false;
@@ -1154,7 +1236,11 @@ class QuestBoardTUI {
         }
       } else if (layout === 'classic') {
         const activeList =
-          this.viewTab === 'rituals' ? this.getFilteredRituals() : this.getFilteredQuests();
+          this.viewTab === 'rituals'
+            ? this.getFilteredRituals()
+            : this.viewTab === 'pouch'
+            ? this.getPouchItems()
+            : this.getFilteredQuests();
         if (key.name === 'up' || str === 'k') {
           if (this.viewTab === 'rituals') {
             this.selectedRitualIndex = Math.max(0, this.selectedRitualIndex - 1);
@@ -1265,9 +1351,22 @@ class QuestBoardTUI {
       } else if (str === 'u') {
         const focused = this.getFocusedItem();
         if (focused?.kind === 'ritual') {
-          resetRitualProgress(focused.item);
+          const info = resetRitualProgress(focused.item, this.state);
+          if (this.arenaTarget?.kind === 'ritual' && this.arenaTarget.id === focused.item.id) {
+            this.focus.running = false;
+            this.focus.round = 1;
+            this.focus.remainingSec = this.focus.durationMins * 60;
+          }
+          if (info.revokedXp > 0 || info.revokedGold > 0 || info.focusRounds > 0) {
+            this.pushArenaLog(focused.item, `RESET PROGRESS (-${info.revokedXp} XP, -${info.revokedGold}g)`);
+          }
           this.save();
-          this.setCombatBanner(`"Reset today's progress for '${focused.item.title}'."`, 'idle');
+          this.setCombatBanner(
+            info.revokedXp > 0
+              ? `↺ Reset progress for '${focused.item.title}' (-${info.revokedXp} XP, -${info.revokedGold}g rolled back).`
+              : `"Reset today's progress for '${focused.item.title}'."`,
+            'idle'
+          );
           this.render();
         } else if (focused?.kind === 'quest' && focused.item.status === 'done') {
           focused.item.status = 'open';
@@ -1275,6 +1374,30 @@ class QuestBoardTUI {
           if (Array.isArray(focused.item.steps)) focused.item.steps.forEach((s) => (s.done = false));
           this.save();
           this.setCombatBanner(`"Re-opened '${focused.item.title}' on the board!"`, 'idle');
+          this.render();
+        }
+      } else if (str === 'T') {
+        const focused = this.getFocusedItem();
+        const v = getBiome(this.state).vocab;
+        if (focused?.kind === 'ritual') {
+          focused.item.inPouch = !focused.item.inPouch;
+          this.save();
+          this.setCombatBanner(
+            focused.item.inPouch
+              ? `★ Added '${focused.item.title}' to Today's ${v.pouch}!`
+              : `Removed '${focused.item.title}' from Today's ${v.pouch}.`,
+            focused.item.inPouch ? 'hype' : 'idle'
+          );
+          this.render();
+        } else if (focused?.kind === 'quest' && focused.item.status === 'open') {
+          focused.item.inPouch = !focused.item.inPouch;
+          this.save();
+          this.setCombatBanner(
+            focused.item.inPouch
+              ? `★ Added '${focused.item.title}' to Today's ${v.pouch}!`
+              : `Returned '${focused.item.title}' to the board.`,
+            focused.item.inPouch ? 'hype' : 'idle'
+          );
           this.render();
         }
       } else if (str === 'd') {
@@ -1516,12 +1639,16 @@ class QuestBoardTUI {
             progressCount: 0,
             completedToday: false,
             lastCompletedDate: null,
+            inPouch: isRitualDueToday({ cadence: p.cadence }),
             rank: p.rank,
             realm: p.realm,
             streak: 0,
             bestStreak: 0,
             totalCompletions: 0,
             createdAt: new Date().toISOString(),
+            steps: [],
+            combatLog: [],
+            todayLedger: null,
             notes: p.note ? [p.note] : [],
           });
           this.save();
@@ -1724,9 +1851,13 @@ function printCliBoardSummary(state) {
 
   const open = state.quests.filter((q) => q.status === 'open');
   const pouch = open.filter((q) => q.inPouch);
+  const pouchRituals = (state.rituals || []).filter((r) => r.inPouch && !r.completedToday);
   const board = open.filter((q) => !q.inPouch);
 
-  console.log(paint(`\n★ ${v.pouch.toUpperCase()} (${pouch.length}):`, { fg: '#ffd166', bold: true }));
+  console.log(paint(`\n★ ${v.pouch.toUpperCase()} (${pouch.length + pouchRituals.length}):`, { fg: '#ffd166', bold: true }));
+  for (const r of pouchRituals) {
+    console.log(`  ⟳ ${renderChargeBar(r.progressCount, r.targetCount)}  ${r.title} [${r.realm}] (${r.streak || 0}d ${biome.isPlain ? 'streak' : 'chain'})`);
+  }
   for (const q of pouch) {
     const hp = computeQuestHp(q);
     const progLabel = biome.isPlain ? `${100 - hp.pct}% done` : `${hp.pct}% HP`;
@@ -1805,12 +1936,16 @@ async function main() {
         progressCount: 0,
         completedToday: false,
         lastCompletedDate: null,
+        inPouch: isRitualDueToday({ cadence }),
         rank,
         realm,
         streak: 0,
         bestStreak: 0,
         totalCompletions: 0,
         createdAt: new Date().toISOString(),
+        steps: [],
+        combatLog: [],
+        todayLedger: null,
         notes: opts.note ? [opts.note] : [],
       });
       saveVaultToFile(opts.vault, state, password);

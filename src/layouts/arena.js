@@ -5,7 +5,7 @@
 
 import { darken } from '../color.js';
 import { wrap } from '../text.js';
-import { RANKS, computeQuestHp, renderChargeBar, getRitualMastery } from '../state.js';
+import { RANKS, computeQuestHp, computeRitualProgressPct, renderChargeBar, getRitualMastery } from '../state.js';
 import { generateEncounter } from '../monsters.js';
 import { drawBar } from './chrome.js';
 
@@ -55,9 +55,7 @@ export function renderArenaLayout(screen, tui, palette, biome) {
   let pctRemaining = 100;
   let pctProgress = 0;
   if (isRitual) {
-    const t = Math.max(1, item.targetCount || 1);
-    const done = Math.min(t, item.progressCount || 0);
-    pctProgress = Math.round((done / t) * 100);
+    pctProgress = computeRitualProgressPct(item);
     pctRemaining = Math.max(0, 100 - pctProgress);
   } else {
     const hp = computeQuestHp(item);
@@ -179,11 +177,42 @@ export function renderArenaLayout(screen, tui, palette, biome) {
         3,
         cy,
         isStandard
-          ? '► [Space] Log +1 Count   [c] Complete Today   [u] Reset'
-          : '► [Space] Log +1 Charge / Strike   [c] Complete Today   [u] Reset',
+          ? '► [Space] Log +1 Count   [c] Complete Today   [u] Reset Progress'
+          : '► [Space] Log +1 Charge / Strike   [c] Complete Today   [u] Reset Progress',
         { fg: palette.accent, bg: palette.bg },
         leftW - 5
       );
+      cy += 2;
+    }
+    if (cy < bottomY - 2) {
+      screen.segs(
+        2,
+        cy,
+        [
+          ['► SUB-TASKS (1-time) ', { fg: palette.accent, bg: palette.bg, bold: true }],
+          ['([1-9] Toggle · [s] Add)', { fg: palette.muted, bg: palette.bg }],
+        ],
+        leftW - 4
+      );
+      cy += 1;
+      const steps = item.steps || [];
+      if (steps.length === 0 && cy < bottomY - 1) {
+        screen.text(3, cy, 'No one-time sub-tasks. Press [s] to add one.', { fg: palette.muted, bg: palette.bg }, leftW - 5);
+      } else {
+        steps.slice(0, 9).forEach((st, idx) => {
+          if (cy >= bottomY - 1) return;
+          screen.segs(
+            3,
+            cy,
+            [
+              [st.done ? '[x] ' : `[${idx + 1}] `, { fg: st.done ? '#80ed99' : palette.hpFull, bg: palette.bg, bold: !st.done }],
+              [st.text, { fg: st.done ? palette.muted : palette.text, bg: palette.bg }],
+            ],
+            leftW - 5
+          );
+          cy += 1;
+        });
+      }
     }
   } else {
     screen.segs(

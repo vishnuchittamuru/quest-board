@@ -39,6 +39,10 @@ import {
   completeQuest,
   strikeRitual,
   resetRitualProgress,
+  toggleRitualStep,
+  recordRitualFocusRound,
+  computeRitualProgressPct,
+  hasRitualResettableProgress,
   cycleQuestRecurrence,
   isRitualDueToday,
   getRitualMastery,
@@ -113,6 +117,27 @@ function normalizeStepsInput(stepsInput) {
 function normalizeNotesInput(notesInput) {
   if (!Array.isArray(notesInput)) return [];
   return notesInput.map((n) => String(n ?? '').trim()).filter(Boolean);
+}
+
+function mergeEditedSteps(existingSteps, incomingSteps) {
+  const prevPool = Array.isArray(existingSteps) ? [...existingSteps] : [];
+  const normalized = normalizeStepsInput(incomingSteps);
+  return normalized.map((step) => {
+    const matchIdx = prevPool.findIndex((p) => p.text === step.text);
+    if (matchIdx >= 0) {
+      const [prev] = prevPool.splice(matchIdx, 1);
+      if (step.done && prev.done) {
+        return {
+          text: step.text,
+          done: true,
+          ...(prev.awardedXp !== undefined ? { awardedXp: prev.awardedXp } : {}),
+          ...(prev.awardedGold !== undefined ? { awardedGold: prev.awardedGold } : {}),
+          ...(prev.wasCrit !== undefined ? { wasCrit: prev.wasCrit } : {}),
+        };
+      }
+    }
+    return step;
+  });
 }
 
 export class VaultSession {
@@ -341,15 +366,20 @@ export class VaultSession {
 
     const ritualMeta = {};
     for (const r of this.state.rituals || []) {
-      const t = Math.max(1, r.targetCount || 1);
-      const done = Math.min(t, r.progressCount || 0);
-      const pctProgress = Math.round((done / t) * 100);
+      const pctProgress = computeRitualProgressPct(r);
+      const steps = Array.isArray(r.steps) ? r.steps : [];
       ritualMeta[r.id] = {
         dueToday: isRitualDueToday(r, now),
         mastery: getRitualMastery(r.streak),
         chargeBar: renderChargeBar(r.progressCount, r.targetCount, 10),
         pctProgress,
         encounter: generateEncounter(r, biome, pctProgress),
+        canReset: hasRitualResettableProgress(r),
+        focusRoundsToday: r.todayLedger?.focusRounds || 0,
+        todayXp: r.todayLedger?.xp || 0,
+        todayGold: r.todayLedger?.gold || 0,
+        stepsDone: steps.filter((s) => s.done).length,
+        stepsTotal: steps.length,
       };
     }
 
@@ -548,7 +578,7 @@ export class VaultSession {
           q.inPouch = Boolean(body.inPouch);
         }
         if (body.steps !== undefined) {
-          q.steps = normalizeStepsInput(body.steps);
+          q.steps = mergeEditedSteps(q.steps, body.steps);
         }
         if (body.notes !== undefined) {
           q.notes = normalizeNotesInput(body.notes);
@@ -747,6 +777,9 @@ export class VaultSession {
         const rank = RANK_KEYS.includes(rawRank) ? rawRank : 'C';
         const realm = this._ensureRealm(body.realm) || 'Homestead';
         const note = String(body.note ?? '').trim();
+        const steps = normalizeStepsInput(body.steps);
+        const inPouch =
+          body.inPouch !== undefined ? Boolean(body.inPouch) : isRitualDueToday({ cadence }, new Date());
 
         const ritual = {
           id: 'rit-' + crypto.randomBytes(4).toString('hex'),
@@ -756,14 +789,17 @@ export class VaultSession {
           progressCount: 0,
           completedToday: false,
           lastCompletedDate: null,
+          inPouch,
           rank,
           realm,
           streak: 0,
           bestStreak: 0,
           totalCompletions: 0,
           createdAt: new Date().toISOString(),
+          steps,
           notes: note ? [note] : [],
           combatLog: [],
+          todayLedger: null,
         };
         state.rituals.unshift(ritual);
         this.speech = {
@@ -798,14 +834,17 @@ export class VaultSession {
           progressCount: 0,
           completedToday: false,
           lastCompletedDate: null,
+          inPouch: isRitualDueToday({ cadence: p.cadence }, new Date()),
           rank: p.rank,
           realm: p.realm,
           streak: 0,
           bestStreak: 0,
           totalCompletions: 0,
           createdAt: new Date().toISOString(),
+          steps: [],
           notes: p.note ? [p.note] : [],
           combatLog: [],
+          todayLedger: null,
         };
         state.rituals.unshift(ritual);
         this.speech = { mood: 'hype', line: `Added ${v.ritual} '${p.title}'!` };
@@ -834,11 +873,84 @@ export class VaultSession {
         if (body.cadence !== undefined && CADENCE_KEYS.includes(body.cadence)) {
           r.cadence = body.cadence;
         }
+        if (body.inPouch !== undefined) {
+          r.inPouch = Boolean(body.inPouch);
+        }
+        if (body.steps !== undefined) {
+          r.steps = mergeEditedSteps(r.steps, body.steps);
+        }
         if (body.notes !== undefined) {
           r.notes = normalizeNotesInput(body.notes);
         }
         this.speech = { mood: 'idle', line: `"Updated details for '${r.title}'!"` };
         event = { kind: 'ritual_update', ritualId: r.id };
+        break;
+      }
+
+      case 'ritual_toggle_pouch': {
+        const r = this._findRitual(body.id);
+        r.inPouch = !r.inPouch;
+        this.speech = {
+          mood: r.inPouch ? 'hype' : 'idle',
+          line: r.inPouch
+            ? `★ Added '${r.title}' to Today's ${v.pouch}!`
+            : `Removed '${r.title}' from Today's ${v.pouch}.`,
+        };
+        event = { kind: 'ritual_toggle_pouch', ritualId: r.id, inPouch: r.inPouch };
+        break;
+      }
+
+      case 'ritual_step_add': {
+        const r = this._findRitual(body.id);
+        const text = String(body.text ?? '').trim();
+        if (!text) throw new HttpError(400, 'Step text is required.');
+        if (!Array.isArray(r.steps)) r.steps = [];
+        r.steps.push({ text, done: false });
+        this.speech = {
+          mood: 'idle',
+          line: biome.isPlain ? `Added one-time sub-task '${text}'.` : `"Added sub-task '${text}' to '${r.title}'!"`,
+        };
+        event = { kind: 'ritual_step_add', ritualId: r.id, text };
+        break;
+      }
+
+      case 'ritual_step_toggle': {
+        const r = this._findRitual(body.id);
+        const res = toggleRitualStep(state, r, body.stepIndex);
+        if (!res) throw new HttpError(400, 'Invalid sub-task index.');
+        if (res.done) {
+          pushCombatLog(
+            r,
+            `${biome.isPlain ? 'SUB-TASK DONE' : res.isCrit ? 'CRIT!' : 'HIT'} ${res.step.text} (+${res.finalXp} XP)`
+          );
+          this.speech = {
+            mood: 'crit',
+            line: biome.isPlain
+              ? `✔ Completed sub-task '${res.step.text}' (+${res.finalXp} XP).`
+              : `${res.isCrit ? '★ CRITICAL! ' : '► '}'${res.step.text}' (+${res.finalXp} XP)!`,
+          };
+        } else {
+          if (res.revokedXp > 0) {
+            pushCombatLog(r, `SUB-TASK UNCHECKED ${res.step.text} (-${res.revokedXp} XP)`);
+          }
+          this.speech = {
+            mood: 'idle',
+            line: `Re-opened sub-task '${res.step.text}'${res.revokedXp ? ` (-${res.revokedXp} XP)` : ''}.`,
+          };
+        }
+        event = { kind: 'ritual_step_toggle', ritualId: r.id, stepIndex: Number(body.stepIndex), ...res };
+        break;
+      }
+
+      case 'item_step_delete': {
+        const item = body.kind === 'ritual' ? this._findRitual(body.id) : this._findQuest(body.id);
+        const idx = Number(body.stepIndex);
+        if (!Array.isArray(item.steps) || !Number.isInteger(idx) || idx < 0 || idx >= item.steps.length) {
+          throw new HttpError(400, 'Invalid sub-step index.');
+        }
+        const [removed] = item.steps.splice(idx, 1);
+        this.speech = { mood: 'idle', line: `Removed step '${removed.text}'.` };
+        event = { kind: 'item_step_delete', id: item.id, stepIndex: idx };
         break;
       }
 
@@ -884,6 +996,9 @@ export class VaultSession {
               ? ` ★ DAILY HABIT BONUS (+60 XP, +30${v.currencyShort})!`
               : ` ★ COMMISSION CHEST OPENED (+60 XP, +30${v.currencyShort})!`;
           }
+          if (res.fullClearTriggered) {
+            msg += biome.isPlain ? " ★ TODAY'S LIST CLEARED!" : ' ★ FULL-CLEAR COMBO!';
+          }
           if (res.chestDrop) {
             const drop = getRelicDisplay(res.chestDrop, biome.isPlain);
             msg += ` ✦ ${biome.isPlain ? 'BADGE' : 'RELIC'}: [${drop.name}]!`;
@@ -914,6 +1029,7 @@ export class VaultSession {
             ? `✔ '${r.title}' completed! (${r.streak}d streak) +${res.finalXp} XP, +${res.finalGold}${v.currencyShort}`
             : `✔ '${r.title}' completed! (${r.streak}d Chain) +${res.finalXp} XP, +${res.finalGold}${v.currencyShort}`;
           if (res.chestOpened) msg += biome.isPlain ? ' ★ DAILY HABIT BONUS!' : ' ★ DAILY COMMISSION CHEST OPENED!';
+          if (res.fullClearTriggered) msg += biome.isPlain ? " ★ TODAY'S LIST CLEARED!" : ' ★ FULL-CLEAR COMBO!';
           if (res.chestDrop) {
             const drop = getRelicDisplay(res.chestDrop, biome.isPlain);
             msg += ` ✦ ${biome.isPlain ? 'BADGE' : 'RELIC'}: [${drop.name}]!`;
@@ -933,9 +1049,21 @@ export class VaultSession {
 
       case 'ritual_reset': {
         const r = this._findRitual(body.id);
-        resetRitualProgress(r);
-        this.speech = { mood: 'idle', line: `"Reset today's progress for '${r.title}'."` };
-        event = { kind: 'ritual_reset', ritualId: r.id };
+        const resetInfo = resetRitualProgress(r, state);
+        if (resetInfo.revokedXp > 0 || resetInfo.revokedGold > 0 || resetInfo.focusRounds > 0) {
+          pushCombatLog(
+            r,
+            `RESET PROGRESS (-${resetInfo.revokedXp} XP, -${resetInfo.revokedGold}${v.currencyShort})`
+          );
+        }
+        this.speech = {
+          mood: 'idle',
+          line:
+            resetInfo.revokedXp > 0
+              ? `↺ Reset progress for '${r.title}' (-${resetInfo.revokedXp} XP, -${resetInfo.revokedGold}${v.currencyShort}).`
+              : `"Reset today's progress for '${r.title}'."`,
+        };
+        event = { kind: 'ritual_reset', ritualId: r.id, ...resetInfo };
         break;
       }
 
@@ -1010,6 +1138,9 @@ export class VaultSession {
               : (state.quests || []).find((q) => q.id === body.targetId);
         }
         if (target) {
+          if (body.targetKind === 'ritual') {
+            recordRitualFocusRound(state, target, reward);
+          }
           pushCombatLog(target, `Focus Round ${round} complete (+${reward.finalXp} XP)`);
         }
         this.speech = {

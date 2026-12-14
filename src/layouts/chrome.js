@@ -130,7 +130,9 @@ export function renderTopChrome(screen, tui, palette, biome) {
 
   const comm = getCommissionStatus(tui.state);
   const openCount = tui.state.quests.filter((q) => q.status === 'open').length;
-  const pouchCount = tui.state.quests.filter((q) => q.status === 'open' && q.inPouch).length;
+  const pouchQuests = tui.state.quests.filter((q) => q.status === 'open' && q.inPouch).length;
+  const pouchRituals = (tui.state.rituals || []).filter((r) => r.inPouch && !r.completedToday).length;
+  const pouchCount = pouchQuests + pouchRituals;
 
   const commPips =
     comm.target > 0
@@ -146,7 +148,7 @@ export function renderTopChrome(screen, tui, palette, biome) {
   if (hero.pouchClearedToday) {
     rightSegs.push([biome.isPlain ? '│ ★ ALL DONE ' : '│ ★ FULL CLEAR ', { fg: '#80ed99', bg: palette.panelBg, bold: true }]);
   } else {
-    rightSegs.push([`│ ${v.pouch}:${pouchCount}/${openCount} `, { fg: palette.pouchAccent, bg: palette.panelBg }]);
+    rightSegs.push([`│ ${v.pouch}:${pouchCount} `, { fg: palette.pouchAccent, bg: palette.panelBg }]);
   }
 
   const rightWidth = rightSegs.reduce((acc, [s]) => acc + strWidth(s), 0);
@@ -172,6 +174,7 @@ export function getHelpSections(biome) {
         ['[a]', `Open ${v.archive} tab`, 'View completed tasks archive / history'],
         ['[Tab] / [S-Tab]', `Cycle ${v.realm} filter (◆ ALL, ...)`, 'Filter tasks by Category / Task Group (fwd / back)'],
         ['[Space]', `Pick for ${v.pouch} [★] / Strike ${v.ritual}`, "Toggle task in Today's List, or log +1 habit count"],
+        ['[T] (Shift+t)', `Toggle ${v.pouch} [★] on any item`, `Add or remove any task or ${v.ritual.toLowerCase()} from Today's List`],
         ['[1] - [9]', 'Strike Sub-step #1-#9 (HP dmg / Crit)', 'Check/uncheck checklist sub-task #1-#9 on selected task'],
         ['[c]', `${v.slay} ${v.quest} / Log ${v.ritual}`, 'Mark selected task or repeating habit as Done'],
         ['[Enter]', 'Enter Battle Arena ([F3]) with selection', 'Open single-task Pomodoro Focus Mode for selected item'],

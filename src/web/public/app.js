@@ -15,6 +15,7 @@ const ui = {
   searchQuery: '',
   selectedQuestId: null,
   selectedRitualId: null,
+  selectedPouchTarget: null, // { kind: 'ritual'|'quest', id: string }
   warCol: 0,
   warRow: 0,
   arenaTarget: null, // { kind: 'quest'|'ritual', id: string }
@@ -275,6 +276,84 @@ function buildWarTableColumns() {
   return cols;
 }
 
+function isCadenceDueTodayClient(cadence) {
+  const dow = new Date().getDay();
+  if (cadence === 'weekdays') return dow >= 1 && dow <= 5;
+  if (cadence === 'weekends') return dow === 0 || dow === 6;
+  return true;
+}
+
+function getPouchItems() {
+  const p = ui.payload;
+  if (!p?.unlocked) return { activeRituals: [], activeQuests: [], completedPouchRituals: [] };
+  const { state, derived } = p;
+  const qLower = ui.searchQuery.trim().toLowerCase();
+
+  let activeRituals = (state.rituals || []).filter((r) => Boolean(r.inPouch) && !r.completedToday);
+  let completedPouchRituals = (state.rituals || []).filter((r) => Boolean(r.inPouch) && Boolean(r.completedToday));
+  let activeQuests = (state.quests || []).filter((q) => q.status === 'open' && Boolean(q.inPouch));
+
+  if (ui.realmFilter !== 'ALL') {
+    activeRituals = activeRituals.filter((r) => r.realm === ui.realmFilter);
+    completedPouchRituals = completedPouchRituals.filter((r) => r.realm === ui.realmFilter);
+    activeQuests = activeQuests.filter((q) => q.realm === ui.realmFilter);
+  }
+
+  if (qLower) {
+    const matches = (item) =>
+      item.title.toLowerCase().includes(qLower) ||
+      (item.realm || '').toLowerCase().includes(qLower) ||
+      (item.notes || []).some((n) => n.toLowerCase().includes(qLower));
+    activeRituals = activeRituals.filter(matches);
+    completedPouchRituals = completedPouchRituals.filter(matches);
+    activeQuests = activeQuests.filter(matches);
+  }
+
+  activeRituals.sort((a, b) => {
+    const aDue = derived.ritualMeta[a.id]?.dueToday ? 0 : 1;
+    const bDue = derived.ritualMeta[b.id]?.dueToday ? 0 : 1;
+    if (aDue !== bDue) return aDue - bDue;
+    return (b.streak || 0) - (a.streak || 0);
+  });
+
+  activeQuests.sort((a, b) => {
+    if (ui.sortMode === 'rank') {
+      const rA = derived.ranks[a.rank]?.order ?? 2;
+      const rB = derived.ranks[b.rank]?.order ?? 2;
+      if (rA !== rB) return rA - rB;
+      return new Date(b.createdAt || 0) - new Date(a.createdAt || 0);
+    }
+    if (ui.sortMode === 'hp') {
+      const hpA = derived.questMeta[a.id]?.hp?.pct ?? 100;
+      const hpB = derived.questMeta[b.id]?.hp?.pct ?? 100;
+      return hpA - hpB;
+    }
+    return new Date(b.createdAt || 0) - new Date(a.createdAt || 0);
+  });
+
+  return { activeRituals, activeQuests, completedPouchRituals };
+}
+
+function getSelectedPouchItem(pouchItems = getPouchItems()) {
+  const flat = [
+    ...pouchItems.activeRituals.map((item) => ({ kind: 'ritual', item })),
+    ...pouchItems.activeQuests.map((item) => ({ kind: 'quest', item })),
+    ...pouchItems.completedPouchRituals.map((item) => ({ kind: 'ritual', item })),
+  ];
+  if (flat.length === 0) {
+    ui.selectedPouchTarget = null;
+    return null;
+  }
+  if (ui.selectedPouchTarget) {
+    const found = flat.find(
+      (entry) => entry.kind === ui.selectedPouchTarget.kind && entry.item.id === ui.selectedPouchTarget.id
+    );
+    if (found) return found;
+  }
+  ui.selectedPouchTarget = { kind: flat[0].kind, id: flat[0].item.id };
+  return flat[0];
+}
+
 function getSelectedQuest(list = getFilteredQuests()) {
   if (list.length === 0) {
     ui.selectedQuestId = null;
@@ -340,6 +419,9 @@ function getFocusedItem() {
     const r = getSelectedRitual();
     return r ? { kind: 'ritual', item: r } : null;
   }
+  if (ui.viewTab === 'pouch') {
+    return getSelectedPouchItem();
+  }
   const q = getSelectedQuest();
   return q ? { kind: 'quest', item: q } : null;
 }
@@ -366,6 +448,16 @@ async function runAction(actionBody, toastMsg = null) {
       showToast(msg);
     } else if (data.event?.kind === 'ritual_strike' && data.event.completed) {
       showToast(`Habit completed! +${data.event.finalXp} XP (${data.event.chestOpened ? 'Bonus Chest Opened!' : 'Streak +1'})`);
+    } else if (data.event?.kind === 'ritual_reset') {
+      ui.focus.running = false;
+      ui.focus.round = 1;
+      ui.focus.remainingSec = ui.focus.durationMins * 60;
+      const ev = data.event;
+      if (ev.revokedXp > 0 || ev.revokedGold > 0) {
+        showToast(`Reset progress (-${ev.revokedXp} XP, -${ev.revokedGold}${data.derived.biome.vocab.currencyShort} rolled back)`);
+      } else {
+        showToast("Reset today's progress.");
+      }
     } else if (data.event?.kind === 'focus_finish_round') {
       showToast(`Focus round complete! +${data.event.finalXp} XP, +${data.event.finalGold}${data.derived.biome.vocab.currencyShort}`);
     }
@@ -416,7 +508,10 @@ function ensureTimerInterval() {
       ui.focus.intervalId = null;
       playFocusChime();
       const target = getArenaTarget();
-      const finishedRound = ui.focus.round;
+      const finishedRound =
+        target?.kind === 'ritual'
+          ? (ui.payload?.derived?.ritualMeta?.[target.item.id]?.focusRoundsToday || 0) + 1
+          : ui.focus.round;
       ui.focus.round += 1;
       ui.focus.remainingSec = ui.focus.durationMins * 60;
       await runAction({
@@ -445,7 +540,10 @@ function setFocusMinutes(mins) {
 
 async function finishFocusRoundNow() {
   const target = getArenaTarget();
-  const round = ui.focus.round;
+  const round =
+    target?.kind === 'ritual'
+      ? (ui.payload?.derived?.ritualMeta?.[target.item.id]?.focusRoundsToday || 0) + 1
+      : ui.focus.round;
   ui.focus.running = false;
   ui.focus.round += 1;
   ui.focus.remainingSec = ui.focus.durationMins * 60;
@@ -556,7 +654,9 @@ function renderTopChrome() {
   const xpPct = Math.min(100, Math.round((hero.xp / Math.max(1, derived.xpReq)) * 100));
 
   const openCount = (state.quests || []).filter((q) => q.status === 'open').length;
-  const pouchCount = (state.quests || []).filter((q) => q.status === 'open' && q.inPouch).length;
+  const pouchQuestsCount = (state.quests || []).filter((q) => q.status === 'open' && q.inPouch).length;
+  const pouchRitualsActive = (state.rituals || []).filter((r) => r.inPouch && !r.completedToday).length;
+  const pouchCount = pouchQuestsCount + pouchRitualsActive;
   const comm = derived.commission;
 
   const heatClass =
@@ -640,7 +740,7 @@ function renderTopChrome() {
                   ? biome.isPlain
                     ? "★ Today's List Cleared!"
                     : '★ FULL CLEAR!'
-                  : `★ ${escapeHtml(v.pouch)}: ${pouchCount}/${openCount}`
+                  : `★ ${escapeHtml(v.pouch)}: ${pouchCount}`
               }
             </span>
           </div>
@@ -663,15 +763,20 @@ function renderClassicBoard() {
   const isStandard = biome.progressMode === 'progress';
 
   const openCount = (state.quests || []).filter((q) => q.status === 'open').length;
-  const pouchCount = (state.quests || []).filter((q) => q.status === 'open' && q.inPouch).length;
+  const pouchQuestsCount = (state.quests || []).filter((q) => q.status === 'open' && q.inPouch).length;
+  const pouchRitualsActive = (state.rituals || []).filter((r) => r.inPouch && !r.completedToday).length;
+  const pouchCount = pouchQuestsCount + pouchRitualsActive;
   const doneCount = (state.quests || []).filter((q) => q.status === 'done').length;
   const dueRituals = (state.rituals || []).filter((r) => derived.ritualMeta[r.id]?.dueToday || r.completedToday);
   const doneRituals = dueRituals.filter((r) => r.completedToday).length;
 
   const isRitualTab = ui.viewTab === 'rituals';
-  const questList = isRitualTab ? [] : getFilteredQuests();
+  const isPouchTab = ui.viewTab === 'pouch';
+  const pouchItems = isPouchTab ? getPouchItems() : null;
+  const selectedPouch = isPouchTab ? getSelectedPouchItem(pouchItems) : null;
+  const questList = isRitualTab || isPouchTab ? [] : getFilteredQuests();
   const ritualList = isRitualTab ? getFilteredRituals() : [];
-  const selectedQuest = isRitualTab ? null : getSelectedQuest(questList);
+  const selectedQuest = isRitualTab || isPouchTab ? null : getSelectedQuest(questList);
   const selectedRitual = isRitualTab ? getSelectedRitual(ritualList) : null;
 
   const realmChips = realms
@@ -695,10 +800,17 @@ function renderClassicBoard() {
 
   const listHtml = isRitualTab
     ? renderClassicRitualList(ritualList, selectedRitual, derived)
+    : isPouchTab
+    ? renderClassicPouchList(pouchItems, selectedPouch, derived, isBloom, isStandard)
     : renderClassicQuestList(questList, selectedQuest, derived, isBloom, isStandard);
 
+  const inspectingRitual = isRitualTab || (isPouchTab && selectedPouch?.kind === 'ritual');
   const inspectorHtml = isRitualTab
     ? renderRitualInspector(selectedRitual, derived)
+    : isPouchTab
+    ? selectedPouch?.kind === 'ritual'
+      ? renderRitualInspector(selectedPouch.item, derived)
+      : renderQuestInspector(selectedPouch?.item || null, derived)
     : renderQuestInspector(selectedQuest, derived);
 
   return `
@@ -764,11 +876,94 @@ function renderClassicBoard() {
 
       <div class="pane inspector-pane">
         <div class="pane-head">
-          <span class="pane-title">${isRitualTab ? `⟳ ${escapeHtml(v.ritual.toUpperCase())} INSPECTOR` : `✦ ${escapeHtml(v.quest.toUpperCase())} INSPECTOR`}</span>
+          <span class="pane-title">${inspectingRitual ? `⟳ ${escapeHtml(v.ritual.toUpperCase())} INSPECTOR` : `✦ ${escapeHtml(v.quest.toUpperCase())} INSPECTOR`}</span>
         </div>
         <div class="inspector-body">
           ${inspectorHtml}
         </div>
+      </div>
+    </div>
+  `;
+}
+
+function renderClassicQuestRow(q, selected, derived, isBloom, isStandard, selectAction = 'select-quest') {
+  const v = derived.biome.vocab;
+  const meta = derived.questMeta[q.id];
+  const hp = meta.hp;
+  const pct = isBloom || isStandard ? meta.pctProgress : hp.pct;
+  const rankMeta = derived.ranks[q.rank] || derived.ranks.C;
+  const barColor = getBarColor(meta.pctProgress, hp.pct, derived);
+  const stepLabel = hp.totalCount > 0 ? `${hp.doneCount}/${hp.totalCount} steps` : `${pct}%`;
+
+  return `
+    <div class="item-row ${selected ? 'selected' : ''} ${q.status === 'done' ? 'done' : ''}" data-action="${selectAction}" data-kind="quest" data-id="${escapeHtml(q.id)}">
+      <div class="item-row-top">
+        <div class="item-row-left">
+          <span class="rank-badge" style="background:${rankMeta.hex}">${escapeHtml(q.rank)}</span>
+          <span style="color:${q.inPouch ? 'var(--gold)' : 'var(--muted)'}">${q.inPouch ? '★' : '·'}</span>
+          <span class="item-title">${escapeHtml(q.title)}</span>
+          ${q.recurrence ? `<span class="tag ritual">⟳ ${escapeHtml(derived.cadences[q.recurrence]?.short || q.recurrence)}</span>` : ''}
+          ${q.bountyMultiplier > 1 ? `<span class="tag fate">♦ ${q.bountyMultiplier}x</span>` : ''}
+        </div>
+        <div class="item-row-actions">
+          ${
+            q.status === 'open'
+              ? `
+            <button class="btn btn-xs ${q.inPouch ? 'btn-gold' : ''}" data-action="quest-toggle-pouch" data-id="${escapeHtml(q.id)}" title="Toggle in ${escapeHtml(v.pouch)}">${q.inPouch ? '★' : '☆'}</button>
+            <button class="btn btn-xs btn-success" data-action="quest-complete" data-id="${escapeHtml(q.id)}" title="${escapeHtml(v.slay)}">✔</button>
+            <button class="btn btn-xs" data-action="enter-arena" data-kind="quest" data-id="${escapeHtml(q.id)}" title="Open Focus/Arena">⚔</button>`
+              : `<button class="btn btn-xs" data-action="quest-reopen" data-id="${escapeHtml(q.id)}">Reopen</button>`
+          }
+        </div>
+      </div>
+      <div class="item-row-sub">
+        <span>‹${escapeHtml(q.realm || 'General')}›</span>
+        <span style="display:inline-flex;align-items:center;gap:6px">
+          <span>${isBloom ? 'Grow' : isStandard ? 'Done' : 'HP'}:</span>
+          <span class="bar-track" style="width:66px"><span class="bar-fill" style="display:block;width:${pct}%;background:${barColor}"></span></span>
+          <span>${escapeHtml(stepLabel)}</span>
+        </span>
+      </div>
+    </div>
+  `;
+}
+
+function renderClassicRitualRow(r, selected, derived, selectAction = 'select-ritual') {
+  const v = derived.biome.vocab;
+  const meta = derived.ritualMeta[r.id];
+  const cad = derived.cadences[r.cadence]?.short || 'DAILY';
+  const stepInfo = meta.stepsTotal > 0 ? `<span class="tag">${meta.stepsDone}/${meta.stepsTotal} steps</span>` : '';
+  return `
+    <div class="item-row ${selected ? 'selected' : ''}" data-action="${selectAction}" data-kind="ritual" data-id="${escapeHtml(r.id)}">
+      <div class="item-row-top">
+        <div class="item-row-left">
+          <span style="color:${r.completedToday ? '#80ed99' : meta.dueToday ? 'var(--ritual)' : 'var(--muted)'};font-weight:700">
+            ${r.completedToday ? '✔' : meta.dueToday ? '⟳' : '·'}
+          </span>
+          <span style="color:${r.inPouch ? 'var(--gold)' : 'var(--muted)'}">${r.inPouch ? '★' : '·'}</span>
+          <span class="item-title" style="${r.completedToday ? 'color:var(--muted)' : ''}">${escapeHtml(r.title)}</span>
+          <span class="tag ritual">${escapeHtml(cad)}</span>
+          <span class="tag" style="color:${meta.mastery.hex}">${escapeHtml(meta.mastery.badge)} ${r.streak || 0}d</span>
+        </div>
+        <div class="item-row-actions">
+          <button class="btn btn-xs ${r.inPouch ? 'btn-gold' : ''}" data-action="ritual-toggle-pouch" data-id="${escapeHtml(r.id)}" title="${r.inPouch ? `Remove from ${escapeHtml(v.pouch)}` : `Add to ${escapeHtml(v.pouch)}`}">${r.inPouch ? '★' : '☆'}</button>
+          ${
+            !r.completedToday
+              ? `<button class="btn btn-xs btn-success" data-action="ritual-strike" data-id="${escapeHtml(r.id)}">+1</button>`
+              : ''
+          }
+          ${
+            meta.canReset
+              ? `<button class="btn btn-xs" data-action="ritual-reset" data-id="${escapeHtml(r.id)}" title="Reset progress & roll back XP">↺</button>`
+              : ''
+          }
+          <button class="btn btn-xs" data-action="enter-arena" data-kind="ritual" data-id="${escapeHtml(r.id)}">⚔</button>
+        </div>
+      </div>
+      <div class="item-row-sub">
+        <span class="mono" style="color:${r.completedToday ? '#80ed99' : 'var(--ritual)'}">${escapeHtml(meta.chargeBar)}</span>
+        ${stepInfo}
+        <span>‹${escapeHtml(r.realm || 'Homestead')}›</span>
       </div>
     </div>
   `;
@@ -785,48 +980,68 @@ function renderClassicQuestList(list, selectedQuest, derived, isBloom, isStandar
     `;
   }
   return list
-    .map((q) => {
-      const selected = selectedQuest?.id === q.id;
-      const meta = derived.questMeta[q.id];
-      const hp = meta.hp;
-      const pct = isBloom || isStandard ? meta.pctProgress : hp.pct;
-      const rankMeta = derived.ranks[q.rank] || derived.ranks.C;
-      const barColor = getBarColor(meta.pctProgress, hp.pct, derived);
-      const stepLabel = hp.totalCount > 0 ? `${hp.doneCount}/${hp.totalCount} steps` : `${pct}%`;
-
-      return `
-        <div class="item-row ${selected ? 'selected' : ''} ${q.status === 'done' ? 'done' : ''}" data-action="select-quest" data-id="${escapeHtml(q.id)}">
-          <div class="item-row-top">
-            <div class="item-row-left">
-              <span class="rank-badge" style="background:${rankMeta.hex}">${escapeHtml(q.rank)}</span>
-              <span style="color:${q.inPouch ? 'var(--gold)' : 'var(--muted)'}">${q.inPouch ? '★' : '·'}</span>
-              <span class="item-title">${escapeHtml(q.title)}</span>
-              ${q.recurrence ? `<span class="tag ritual">⟳ ${escapeHtml(derived.cadences[q.recurrence]?.short || q.recurrence)}</span>` : ''}
-              ${q.bountyMultiplier > 1 ? `<span class="tag fate">♦ ${q.bountyMultiplier}x</span>` : ''}
-            </div>
-            <div class="item-row-actions">
-              ${
-                q.status === 'open'
-                  ? `
-                <button class="btn btn-xs ${q.inPouch ? 'btn-gold' : ''}" data-action="quest-toggle-pouch" data-id="${escapeHtml(q.id)}" title="Toggle in ${escapeHtml(v.pouch)}">${q.inPouch ? '★' : '☆'}</button>
-                <button class="btn btn-xs btn-success" data-action="quest-complete" data-id="${escapeHtml(q.id)}" title="${escapeHtml(v.slay)}">✔</button>
-                <button class="btn btn-xs" data-action="enter-arena" data-kind="quest" data-id="${escapeHtml(q.id)}" title="Open Focus/Arena">⚔</button>`
-                  : `<button class="btn btn-xs" data-action="quest-reopen" data-id="${escapeHtml(q.id)}">Reopen</button>`
-              }
-            </div>
-          </div>
-          <div class="item-row-sub">
-            <span>‹${escapeHtml(q.realm || 'General')}›</span>
-            <span style="display:inline-flex;align-items:center;gap:6px">
-              <span>${isBloom ? 'Grow' : isStandard ? 'Done' : 'HP'}:</span>
-              <span class="bar-track" style="width:66px"><span class="bar-fill" style="display:block;width:${pct}%;background:${barColor}"></span></span>
-              <span>${escapeHtml(stepLabel)}</span>
-            </span>
-          </div>
-        </div>
-      `;
-    })
+    .map((q) => renderClassicQuestRow(q, selectedQuest?.id === q.id, derived, isBloom, isStandard, 'select-quest'))
     .join('');
+}
+
+function renderClassicPouchList(pouchItems, selectedPouch, derived, isBloom, isStandard) {
+  const v = derived.biome.vocab;
+  const { activeRituals, activeQuests, completedPouchRituals } = pouchItems;
+  if (activeRituals.length === 0 && activeQuests.length === 0 && completedPouchRituals.length === 0) {
+    return `
+      <div class="empty-state">
+        <p>No items in ${escapeHtml(v.pouch)} yet.</p>
+        <p class="muted" style="font-size:0.84rem">Due daily habits are added automatically each day, or click ☆ on any task or habit to add it.</p>
+        <button class="btn btn-primary btn-sm" data-action="open-create" data-kind="quest">+ Create ${escapeHtml(v.quest)}</button>
+      </div>
+    `;
+  }
+
+  let html = '';
+  if (activeRituals.length > 0) {
+    html += `<div class="list-section-divider">⟳ ${escapeHtml(v.rituals.toUpperCase())} (${activeRituals.length})</div>`;
+    html += activeRituals
+      .map((r) =>
+        renderClassicRitualRow(
+          r,
+          selectedPouch?.kind === 'ritual' && selectedPouch?.item?.id === r.id,
+          derived,
+          'select-pouch-item'
+        )
+      )
+      .join('');
+  }
+  if (activeQuests.length > 0) {
+    if (activeRituals.length > 0) {
+      html += `<div class="list-section-divider">★ ${escapeHtml(v.quests.toUpperCase())} (${activeQuests.length})</div>`;
+    }
+    html += activeQuests
+      .map((q) =>
+        renderClassicQuestRow(
+          q,
+          selectedPouch?.kind === 'quest' && selectedPouch?.item?.id === q.id,
+          derived,
+          isBloom,
+          isStandard,
+          'select-pouch-item'
+        )
+      )
+      .join('');
+  }
+  if (completedPouchRituals.length > 0) {
+    html += `<div class="list-section-divider">✔ COMPLETED TODAY (${completedPouchRituals.length})</div>`;
+    html += completedPouchRituals
+      .map((r) =>
+        renderClassicRitualRow(
+          r,
+          selectedPouch?.kind === 'ritual' && selectedPouch?.item?.id === r.id,
+          derived,
+          'select-pouch-item'
+        )
+      )
+      .join('');
+  }
+  return html;
 }
 
 function renderClassicRitualList(list, selectedRitual, derived) {
@@ -841,37 +1056,34 @@ function renderClassicRitualList(list, selectedRitual, derived) {
     `;
   }
   return list
-    .map((r) => {
-      const selected = selectedRitual?.id === r.id;
-      const meta = derived.ritualMeta[r.id];
-      const cad = derived.cadences[r.cadence]?.short || 'DAILY';
-      return `
-        <div class="item-row ${selected ? 'selected' : ''}" data-action="select-ritual" data-id="${escapeHtml(r.id)}">
-          <div class="item-row-top">
-            <div class="item-row-left">
-              <span style="color:${r.completedToday ? '#80ed99' : meta.dueToday ? 'var(--ritual)' : 'var(--muted)'};font-weight:700">
-                ${r.completedToday ? '✔' : meta.dueToday ? '⟳' : '·'}
-              </span>
-              <span class="item-title" style="${r.completedToday ? 'color:var(--muted)' : ''}">${escapeHtml(r.title)}</span>
-              <span class="tag">${escapeHtml(cad)}</span>
-              <span class="tag" style="color:${meta.mastery.hex}">${escapeHtml(meta.mastery.badge)} ${r.streak || 0}d</span>
-            </div>
-            <div class="item-row-actions">
-              ${
-                r.completedToday
-                  ? `<button class="btn btn-xs" data-action="ritual-reset" data-id="${escapeHtml(r.id)}">Reset</button>`
-                  : `<button class="btn btn-xs btn-success" data-action="ritual-strike" data-id="${escapeHtml(r.id)}">+1</button>`
-              }
-              <button class="btn btn-xs" data-action="enter-arena" data-kind="ritual" data-id="${escapeHtml(r.id)}">⚔</button>
-            </div>
-          </div>
-          <div class="item-row-sub">
-            <span class="mono" style="color:${r.completedToday ? '#80ed99' : 'var(--ritual)'}">${escapeHtml(meta.chargeBar)}</span>
-            <span>‹${escapeHtml(r.realm || 'Homestead')}›</span>
-          </div>
-        </div>
-      `;
-    })
+    .map((r) => renderClassicRitualRow(r, selectedRitual?.id === r.id, derived, 'select-ritual'))
+    .join('');
+}
+
+function renderStepRowsHtml(kind, item, toggleAction, disabled = false) {
+  const steps = item.steps || [];
+  if (steps.length === 0) {
+    return `<div class="muted" style="font-size:0.84rem">${
+      kind === 'ritual'
+        ? 'No one-time sub-tasks yet. Add one below (won’t repeat tomorrow).'
+        : 'No steps yet. Add a checklist step below.'
+    }</div>`;
+  }
+  return steps
+    .map(
+      (st, idx) => `
+      <div class="step-row">
+        <button class="step-item ${st.done ? 'done' : ''}" data-action="${toggleAction}" data-id="${escapeHtml(item.id)}" data-step="${idx}" ${disabled ? 'disabled' : ''}>
+          <span class="step-idx">${st.done ? '[✔]' : `[${idx + 1}]`}</span>
+          <span class="step-text">${escapeHtml(st.text)}</span>
+        </button>
+        ${
+          disabled
+            ? ''
+            : `<button class="btn btn-xs" data-action="delete-step" data-kind="${kind}" data-id="${escapeHtml(item.id)}" data-step="${idx}" title="Remove step">✕</button>`
+        }
+      </div>`
+    )
     .join('');
 }
 
@@ -899,18 +1111,7 @@ function renderQuestInspector(q, derived) {
     ? `${pct}%${hp.totalCount > 0 ? ` (${hp.doneCount}/${hp.totalCount} steps)` : ''}`
     : `${hp.current}/${hp.max} (${hp.pct}%)`;
 
-  const stepsHtml =
-    (q.steps || []).length === 0
-      ? `<div class="muted" style="font-size:0.84rem">No steps yet. Add a checklist step below.</div>`
-      : (q.steps || [])
-          .map(
-            (st, idx) => `
-          <button class="step-item ${st.done ? 'done' : ''}" data-action="quest-step-toggle" data-id="${escapeHtml(q.id)}" data-step="${idx}" ${q.status === 'done' ? 'disabled' : ''}>
-            <span class="step-idx">${st.done ? '[✔]' : `[${idx + 1}]`}</span>
-            <span class="step-text">${escapeHtml(st.text)}</span>
-          </button>`
-          )
-          .join('');
+  const stepsHtml = renderStepRowsHtml('quest', q, 'quest-step-toggle', q.status === 'done');
 
   const notesHtml =
     (q.notes || []).length === 0
@@ -1008,6 +1209,8 @@ function renderRitualInspector(r, derived) {
       ? `<div class="muted" style="font-size:0.84rem">No notes yet.</div>`
       : `<ul class="notes-list">${r.notes.map((n) => `<li>${escapeHtml(n)}</li>`).join('')}</ul>`;
 
+  const stepsHtml = renderStepRowsHtml('ritual', r, 'ritual-step-toggle', false);
+
   return `
     <div class="inspector-meta">
       <button class="rank-badge" style="background:${rankMeta.hex};border:none;cursor:pointer" data-action="quest-cycle-rank" data-id="${escapeHtml(r.id)}">${escapeHtml(r.rank)}</button>
@@ -1018,6 +1221,7 @@ function renderRitualInspector(r, derived) {
           ? `<span class="tag ritual">⟳ DUE TODAY</span>`
           : `<span class="tag">REST DAY</span>`
       }
+      ${r.inPouch ? `<span class="tag pouch">★ IN ${escapeHtml(v.pouch.toUpperCase())}</span>` : ''}
       <span class="tag">${escapeHtml(v.realm)}: ${escapeHtml(r.realm || 'Homestead')}</span>
     </div>
 
@@ -1044,19 +1248,35 @@ function renderRitualInspector(r, derived) {
       <strong style="color:var(--xp-bar)">+${xp} XP</strong>
       <strong style="color:var(--gold)">+${gold}${escapeHtml(v.currencyShort)}</strong>
       ${(r.targetCount || 1) > 1 ? `<span class="muted">(+6 XP per charge)</span>` : ''}
+      ${meta.todayXp > 0 ? `<span class="tag">Earned today: +${meta.todayXp} XP</span>` : ''}
     </div>
 
     <div class="inspector-actions">
+      <button class="btn btn-sm ${r.inPouch ? 'btn-gold' : ''}" data-action="ritual-toggle-pouch" data-id="${escapeHtml(r.id)}">${r.inPouch ? `★ In ${escapeHtml(v.pouch)}` : `☆ Add to ${escapeHtml(v.pouch)}`}</button>
       ${
-        r.completedToday
-          ? `<button class="btn btn-sm" data-action="ritual-reset" data-id="${escapeHtml(r.id)}">↺ Reset Today</button>`
-          : `
+        !r.completedToday
+          ? `
         <button class="btn btn-sm btn-primary" data-action="ritual-strike" data-id="${escapeHtml(r.id)}">+1 ${biome.isPlain ? 'Count' : 'Charge'}</button>
         <button class="btn btn-sm btn-success" data-action="ritual-complete" data-id="${escapeHtml(r.id)}">✔ Complete Today</button>`
+          : ''
+      }
+      ${
+        meta.canReset
+          ? `<button class="btn btn-sm" data-action="ritual-reset" data-id="${escapeHtml(r.id)}">↺ Reset Progress${meta.todayXp > 0 ? ` (-${meta.todayXp} XP)` : ''}</button>`
+          : ''
       }
       <button class="btn btn-sm" data-action="enter-arena" data-kind="ritual" data-id="${escapeHtml(r.id)}">⚔ ${biome.isPlain ? 'Focus Mode' : 'Battle Arena'}</button>
       <button class="btn btn-sm" data-action="open-edit" data-kind="ritual" data-id="${escapeHtml(r.id)}">✎ Edit</button>
       <button class="btn btn-sm btn-danger" data-action="confirm-delete" data-kind="ritual" data-id="${escapeHtml(r.id)}" data-title="${escapeHtml(r.title)}">✕ Delete</button>
+    </div>
+
+    <div>
+      <div class="section-label">Sub-Tasks <span class="muted" style="font-weight:400;text-transform:none">(one-time — won't repeat)</span></div>
+      <div class="steps-list">${stepsHtml}</div>
+      <form class="inline-add-form" data-form="add-ritual-step" data-id="${escapeHtml(r.id)}">
+        <input class="input" name="stepText" type="text" placeholder="Add a one-time sub-task..." />
+        <button class="btn btn-sm" type="submit">+ Step</button>
+      </form>
     </div>
 
     <div>
@@ -1129,18 +1349,25 @@ function renderWarTable() {
                       <div class="kanban-card-top">
                         <span class="kanban-card-title">
                           <span style="color:${item.completedToday ? '#80ed99' : 'var(--ritual)'}">${item.completedToday ? '✔' : meta.dueToday ? '⟳' : '·'}</span>
+                          ${item.inPouch ? '<span style="color:var(--gold)">★</span> ' : ''}
                           ${escapeHtml(item.title)}
                         </span>
                         <span class="tag">${escapeHtml(cad)}</span>
                       </div>
                       <div class="mono" style="font-size:0.76rem;color:${item.completedToday ? '#80ed99' : 'var(--muted)'}">
-                        ${escapeHtml(meta.chargeBar)} · ♦${item.streak || 0}d
+                        ${escapeHtml(meta.chargeBar)}${meta.stepsTotal > 0 ? ` · ${meta.stepsDone}/${meta.stepsTotal} steps` : ''} · ♦${item.streak || 0}d
                       </div>
                       <div class="kanban-card-actions">
+                        <button class="btn btn-xs ${item.inPouch ? 'btn-gold' : ''}" data-action="ritual-toggle-pouch" data-id="${escapeHtml(item.id)}" title="${item.inPouch ? `Remove from ${escapeHtml(v.pouch)}` : `Add to ${escapeHtml(v.pouch)}`}">${item.inPouch ? '★' : '☆'}</button>
                         ${
-                          item.completedToday
-                            ? `<button class="btn btn-xs" data-action="ritual-reset" data-id="${escapeHtml(item.id)}">Reset</button>`
-                            : `<button class="btn btn-xs btn-success" data-action="ritual-strike" data-id="${escapeHtml(item.id)}">+1</button>`
+                          !item.completedToday
+                            ? `<button class="btn btn-xs btn-success" data-action="ritual-strike" data-id="${escapeHtml(item.id)}">+1</button>`
+                            : ''
+                        }
+                        ${
+                          meta.canReset
+                            ? `<button class="btn btn-xs" data-action="ritual-reset" data-id="${escapeHtml(item.id)}" title="Reset progress & roll back XP">↺</button>`
+                            : ''
                         }
                         <button class="btn btn-xs" data-action="enter-arena" data-kind="ritual" data-id="${escapeHtml(item.id)}">⚔</button>
                         <button class="btn btn-xs" data-action="open-edit" data-kind="ritual" data-id="${escapeHtml(item.id)}">✎</button>
@@ -1290,6 +1517,7 @@ function renderArena() {
       ? encounter.staggerLine
       : encounter.taunt;
 
+  const displayRound = isRitual ? (meta.focusRoundsToday || 0) + 1 : ui.focus.round;
   const actionsArea = isRitual
     ? `
       <div class="progress-block">
@@ -1297,35 +1525,39 @@ function renderArena() {
           <span style="color:var(--ritual);font-weight:700">${isStandard ? '⟳ DAILY PROGRESS' : '⟳ REPEATING CHARGES'}</span>
           <span style="color:${meta.mastery.hex}">${escapeHtml(meta.mastery.badge)} ${item.streak || 0}d chain</span>
         </div>
-        <div class="mono" style="margin-bottom:10px">${escapeHtml(meta.chargeBar)}</div>
+        <div class="mono" style="margin-bottom:10px">${escapeHtml(meta.chargeBar)}${meta.todayXp > 0 ? ` · +${meta.todayXp} XP today` : ''}</div>
         <div class="inspector-actions">
+          <button class="btn btn-sm ${item.inPouch ? 'btn-gold' : ''}" data-action="ritual-toggle-pouch" data-id="${escapeHtml(item.id)}">${item.inPouch ? `★ In ${escapeHtml(v.pouch)}` : `☆ Add to ${escapeHtml(v.pouch)}`}</button>
           ${
-            item.completedToday
-              ? `<button class="btn btn-sm" data-action="ritual-reset" data-id="${escapeHtml(item.id)}">↺ Reset Today</button>`
-              : `
+            !item.completedToday
+              ? `
             <button class="btn btn-sm btn-primary" data-action="ritual-strike" data-id="${escapeHtml(item.id)}">[Space] +1 ${isStandard ? 'Count' : 'Charge'}</button>
             <button class="btn btn-sm btn-success" data-action="ritual-complete" data-id="${escapeHtml(item.id)}">[c] Complete Today</button>`
+              : ''
+          }
+          ${
+            meta.canReset
+              ? `<button class="btn btn-sm" data-action="ritual-reset" data-id="${escapeHtml(item.id)}">[u] Reset Progress${meta.todayXp > 0 ? ` (-${meta.todayXp} XP)` : ''}</button>`
+              : ''
           }
           <button class="btn btn-sm" data-action="open-edit" data-kind="ritual" data-id="${escapeHtml(item.id)}">✎ Edit</button>
         </div>
+      </div>
+      <div>
+        <div class="section-label">Sub-Tasks <span class="muted" style="font-weight:400;text-transform:none">(one-time — won't repeat)</span></div>
+        <div class="steps-list">
+          ${renderStepRowsHtml('ritual', item, 'ritual-step-toggle', false)}
+        </div>
+        <form class="inline-add-form" data-form="add-ritual-step" data-id="${escapeHtml(item.id)}">
+          <input class="input" name="stepText" type="text" placeholder="Add a one-time sub-task..." />
+          <button class="btn btn-sm" type="submit">+ Step</button>
+        </form>
       </div>`
     : `
       <div>
         <div class="section-label">${isBloom ? '✿ Tending Actions' : isStandard ? '► Checklist Steps' : '⚔ Attack Moves'}</div>
         <div class="steps-list">
-          ${
-            (item.steps || []).length === 0
-              ? `<div class="muted" style="font-size:0.84rem">No steps defined. Use Direct Strike to log +25% progress, or add steps below.</div>`
-              : (item.steps || [])
-                  .map(
-                    (st, idx) => `
-                  <button class="step-item ${st.done ? 'done' : ''}" data-action="quest-step-toggle" data-id="${escapeHtml(item.id)}" data-step="${idx}" ${item.status === 'done' ? 'disabled' : ''}>
-                    <span class="step-idx">${st.done ? '[✔]' : `[${idx + 1}]`}</span>
-                    <span class="step-text">${escapeHtml(st.text)}</span>
-                  </button>`
-                  )
-                  .join('')
-          }
+          ${renderStepRowsHtml('quest', item, 'quest-step-toggle', item.status === 'done')}
         </div>
         ${
           item.status === 'open'
@@ -1384,7 +1616,7 @@ function renderArena() {
           <div class="pomodoro-box">
             <div class="pomodoro-top">
               <div>
-                <div class="section-label" style="margin-bottom:2px">Round ${ui.focus.round} · Pomodoro Focus</div>
+                <div class="section-label" style="margin-bottom:2px">Round ${displayRound} · Pomodoro Focus</div>
                 <div id="arena-timer-readout" class="timer-readout" style="color:${ui.focus.running ? '#80ed99' : 'var(--accent)'}">${formatTimer(ui.focus.remainingSec)}</div>
               </div>
               <div style="display:flex;gap:6px;flex-wrap:wrap">
@@ -1530,6 +1762,12 @@ function renderModal() {
                   .join('')}
               </select>
             </div>
+          </div>
+          <div class="form-group" style="display:flex;align-items:center">
+            <label style="display:flex;align-items:center;gap:8px;margin:0;cursor:pointer;color:var(--text)">
+              <input type="checkbox" name="inPouch" ${(isEdit ? Boolean(item.inPouch) : isCadenceDueTodayClient(item.cadence || 'daily')) ? 'checked' : ''} />
+              Include in ${escapeHtml(v.pouch)} (auto-enabled when due)
+            </label>
           </div>`
             : `
           <div class="form-row-2">
@@ -1550,12 +1788,12 @@ function renderModal() {
                 Include in ${escapeHtml(v.pouch)}
               </label>
             </div>
-          </div>
-          <div class="form-group">
-            <label for="f-steps">Checklist Sub-Steps (one per line or comma-separated)</label>
-            <textarea id="f-steps" class="input" name="steps" placeholder="Step 1&#10;Step 2">${escapeHtml(stepsText)}</textarea>
           </div>`
         }
+        <div class="form-group">
+          <label for="f-steps">${isRitual ? "Checklist Sub-Tasks (one per line or comma-separated — one-time, won't repeat)" : 'Checklist Sub-Steps (one per line or comma-separated)'}</label>
+          <textarea id="f-steps" class="input" name="steps" placeholder="Step 1&#10;Step 2">${escapeHtml(stepsText)}</textarea>
+        </div>
         <div class="form-group">
           <label for="f-notes">${isEdit ? 'Notes (one per line)' : 'Initial Note (optional)'}</label>
           ${
@@ -1821,6 +2059,19 @@ function renderModal() {
       </div>
     </div>
   `;
+
+  if (m.type === 'create_edit' && m.kind === 'ritual' && m.mode === 'create') {
+    const cadenceSel = modalRoot.querySelector('#f-cadence');
+    const inPouchBox = modalRoot.querySelector('[name="inPouch"]');
+    inPouchBox?.addEventListener('change', () => {
+      inPouchBox.dataset.userTouched = '1';
+    });
+    cadenceSel?.addEventListener('change', () => {
+      if (inPouchBox && !inPouchBox.dataset.userTouched) {
+        inPouchBox.checked = isCadenceDueTodayClient(cadenceSel.value);
+      }
+    });
+  }
 }
 
 // ============================================================================
@@ -1908,7 +2159,7 @@ document.addEventListener('click', async (e) => {
 
   // Prevent row selection click when clicking nested row action buttons
   if (
-    ['quest-toggle-pouch', 'quest-complete', 'quest-reopen', 'enter-arena', 'ritual-strike', 'ritual-reset', 'quest-move-realm', 'open-edit'].includes(
+    ['quest-toggle-pouch', 'quest-complete', 'quest-reopen', 'enter-arena', 'ritual-toggle-pouch', 'ritual-strike', 'ritual-complete', 'ritual-reset', 'quest-move-realm', 'open-edit'].includes(
       action
     )
   ) {
@@ -1943,6 +2194,10 @@ document.addEventListener('click', async (e) => {
       break;
     case 'select-ritual':
       ui.selectedRitualId = target.dataset.id;
+      render();
+      break;
+    case 'select-pouch-item':
+      ui.selectedPouchTarget = { kind: target.dataset.kind, id: target.dataset.id };
       render();
       break;
     case 'select-war-card':
@@ -2053,6 +2308,24 @@ document.addEventListener('click', async (e) => {
         realm: target.dataset.realm,
       });
       break;
+    case 'ritual-toggle-pouch':
+      await runAction({ type: 'ritual_toggle_pouch', id: target.dataset.id });
+      break;
+    case 'ritual-step-toggle':
+      await runAction({
+        type: 'ritual_step_toggle',
+        id: target.dataset.id,
+        stepIndex: Number(target.dataset.step),
+      });
+      break;
+    case 'delete-step':
+      await runAction({
+        type: 'item_step_delete',
+        kind: target.dataset.kind,
+        id: target.dataset.id,
+        stepIndex: Number(target.dataset.step),
+      });
+      break;
     case 'ritual-strike':
       await runAction({ type: 'ritual_strike', id: target.dataset.id });
       break;
@@ -2127,6 +2400,13 @@ document.addEventListener('submit', async (e) => {
     return;
   }
 
+  if (form.dataset.form === 'add-ritual-step') {
+    const text = String(fd.get('stepText') || '').trim();
+    if (!text) return;
+    await runAction({ type: 'ritual_step_add', id: form.dataset.id, text });
+    return;
+  }
+
   if (form.dataset.form === 'add-note') {
     const text = String(fd.get('noteText') || '').trim();
     if (!text) return;
@@ -2147,6 +2427,21 @@ document.addEventListener('submit', async (e) => {
     if (!title) return;
 
     if (isRitual) {
+      const prevSteps = Array.isArray(m.item?.steps) ? [...m.item.steps] : [];
+      const stepsValue = isEdit
+        ? String(fd.get('steps') || '')
+            .split(/\r?\n/)
+            .map((s) => s.trim())
+            .filter(Boolean)
+            .map((text) => {
+              const matchIdx = prevSteps.findIndex((p) => p.text === text);
+              if (matchIdx >= 0) {
+                const [matched] = prevSteps.splice(matchIdx, 1);
+                return { text, done: Boolean(matched.done) };
+              }
+              return { text, done: false };
+            })
+        : String(fd.get('steps') || '');
       const payload = {
         type: isEdit ? 'ritual_update' : 'ritual_create',
         id: m.item?.id,
@@ -2155,6 +2450,8 @@ document.addEventListener('submit', async (e) => {
         realm: fd.get('realm'),
         targetCount: Number(fd.get('targetCount')) || 1,
         cadence: fd.get('cadence'),
+        inPouch: form.querySelector('[name="inPouch"]')?.checked ?? true,
+        steps: stepsValue,
       };
       if (isEdit) {
         payload.notes = String(fd.get('notes') || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
@@ -2375,6 +2672,17 @@ document.addEventListener('keydown', async (e) => {
         const cur = getSelectedRitual(list);
         const idx = Math.max(0, list.findIndex((r) => r.id === cur?.id) - 1);
         if (list[idx]) ui.selectedRitualId = list[idx].id;
+      } else if (ui.viewTab === 'pouch') {
+        const items = getPouchItems();
+        const flat = [
+          ...items.activeRituals.map((item) => ({ kind: 'ritual', item })),
+          ...items.activeQuests.map((item) => ({ kind: 'quest', item })),
+          ...items.completedPouchRituals.map((item) => ({ kind: 'ritual', item })),
+        ];
+        const cur = getSelectedPouchItem(items);
+        const curIdx = flat.findIndex((x) => x.kind === cur?.kind && x.item.id === cur?.item?.id);
+        const next = flat[Math.max(0, curIdx - 1)];
+        if (next) ui.selectedPouchTarget = { kind: next.kind, id: next.item.id };
       } else {
         const list = getFilteredQuests();
         const cur = getSelectedQuest(list);
@@ -2391,6 +2699,17 @@ document.addEventListener('keydown', async (e) => {
         const cur = getSelectedRitual(list);
         const idx = Math.min(list.length - 1, list.findIndex((r) => r.id === cur?.id) + 1);
         if (list[idx]) ui.selectedRitualId = list[idx].id;
+      } else if (ui.viewTab === 'pouch') {
+        const items = getPouchItems();
+        const flat = [
+          ...items.activeRituals.map((item) => ({ kind: 'ritual', item })),
+          ...items.activeQuests.map((item) => ({ kind: 'quest', item })),
+          ...items.completedPouchRituals.map((item) => ({ kind: 'ritual', item })),
+        ];
+        const cur = getSelectedPouchItem(items);
+        const curIdx = flat.findIndex((x) => x.kind === cur?.kind && x.item.id === cur?.item?.id);
+        const next = flat[Math.min(flat.length - 1, curIdx + 1)];
+        if (next) ui.selectedPouchTarget = { kind: next.kind, id: next.item.id };
       } else {
         const list = getFilteredQuests();
         const cur = getSelectedQuest(list);
@@ -2482,11 +2801,22 @@ document.addEventListener('keydown', async (e) => {
     }
   } else if (e.key >= '1' && e.key <= '9') {
     const focused = getFocusedItem();
+    const idx = Number(e.key) - 1;
     if (focused?.kind === 'quest' && focused.item.status === 'open') {
-      const idx = Number(e.key) - 1;
       if (focused.item.steps?.[idx]) {
         await runAction({ type: 'quest_step_toggle', id: focused.item.id, stepIndex: idx });
       }
+    } else if (focused?.kind === 'ritual') {
+      if (focused.item.steps?.[idx]) {
+        await runAction({ type: 'ritual_step_toggle', id: focused.item.id, stepIndex: idx });
+      }
+    }
+  } else if (e.key === 'T') {
+    const focused = getFocusedItem();
+    if (focused?.kind === 'ritual') {
+      await runAction({ type: 'ritual_toggle_pouch', id: focused.item.id });
+    } else if (focused?.kind === 'quest') {
+      await runAction({ type: 'quest_toggle_pouch', id: focused.item.id });
     }
   } else if (e.key === 'c') {
     const focused = getFocusedItem();
@@ -2515,7 +2845,7 @@ document.addEventListener('keydown', async (e) => {
     const focused = getFocusedItem();
     if (focused) openEditModal(focused.kind, focused.item.id);
   } else if (e.key === 's') {
-    document.querySelector('[data-form="add-step"] input')?.focus();
+    document.querySelector('[data-form="add-step"] input, [data-form="add-ritual-step"] input')?.focus();
   } else if (e.key === 'm') {
     document.querySelector('[data-form="add-note"] input')?.focus();
   } else if (e.key === 'r') {

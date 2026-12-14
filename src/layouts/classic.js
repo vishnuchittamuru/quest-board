@@ -10,6 +10,7 @@ import {
   RANKS,
   CADENCES,
   computeQuestHp,
+  computeRitualProgressPct,
   isRitualDueToday,
   getRitualMastery,
   renderChargeBar,
@@ -35,7 +36,9 @@ export function renderClassicLayout(screen, tui, palette, biome) {
 
   // Row 4: Sub-tabs & Realm Filter Bar
   const openCount = tui.state.quests.filter((q) => q.status === 'open').length;
-  const pouchCount = tui.state.quests.filter((q) => q.status === 'open' && q.inPouch).length;
+  const pouchQuests = tui.state.quests.filter((q) => q.status === 'open' && q.inPouch).length;
+  const pouchRituals = (tui.state.rituals || []).filter((r) => r.inPouch && !r.completedToday).length;
+  const pouchCount = pouchQuests + pouchRituals;
   const dueRituals = (tui.state.rituals || []).filter((r) => isRitualDueToday(r) || r.completedToday);
   const doneRituals = dueRituals.filter((r) => r.completedToday).length;
   const doneQuests = tui.state.quests.filter((q) => q.status === 'done').length;
@@ -138,6 +141,9 @@ export function renderClassicLayout(screen, tui, palette, biome) {
       ? `✦ ${v.archive.toUpperCase()}`
       : `§ ${v.quests.toUpperCase()} BOARD`;
 
+  const focusedPouch = tui.viewTab === 'pouch' ? tui.getFocusedItem() : null;
+  const inspectingRitual = tui.viewTab === 'rituals' || (tui.viewTab === 'pouch' && focusedPouch?.kind === 'ritual');
+
   screen.box(0, paneY, leftW, paneH, {
     kind: biome.boxKind,
     st: borderStyle,
@@ -147,13 +153,20 @@ export function renderClassicLayout(screen, tui, palette, biome) {
   screen.box(leftW, paneY, rightW, paneH, {
     kind: biome.boxKind,
     st: borderStyle,
-    title: tui.viewTab === 'rituals' ? `⟳ ${v.ritual.toUpperCase()} INSPECTOR` : `✦ ${v.quest.toUpperCase()} INSPECTOR`,
+    title: inspectingRitual ? `⟳ ${v.ritual.toUpperCase()} INSPECTOR` : `✦ ${v.quest.toUpperCase()} INSPECTOR`,
     titleSt: { fg: palette.accent2, bg: palette.bg, bold: true },
   });
 
   if (tui.viewTab === 'rituals') {
     renderRitualList(screen, tui, palette, biome, 1, paneY + 1, leftW - 2, paneH - 2);
     renderRitualInspector(screen, tui, palette, biome, leftW + 1, paneY + 1, rightW - 2, paneH - 2);
+  } else if (tui.viewTab === 'pouch') {
+    renderPouchList(screen, tui, palette, biome, 1, paneY + 1, leftW - 2, paneH - 2);
+    if (focusedPouch?.kind === 'ritual') {
+      renderRitualInspector(screen, tui, palette, biome, leftW + 1, paneY + 1, rightW - 2, paneH - 2, focusedPouch.item);
+    } else {
+      renderQuestInspector(screen, tui, palette, biome, leftW + 1, paneY + 1, rightW - 2, paneH - 2, focusedPouch?.item || null);
+    }
   } else {
     renderQuestList(screen, tui, palette, biome, 1, paneY + 1, leftW - 2, paneH - 2);
     renderQuestInspector(screen, tui, palette, biome, leftW + 1, paneY + 1, rightW - 2, paneH - 2);
@@ -268,8 +281,90 @@ function renderQuestList(screen, tui, palette, biome, x, y, w, h) {
   });
 }
 
-function renderQuestInspector(screen, tui, palette, biome, x, y, w, h) {
-  const q = tui.getSelectedQuest();
+function renderPouchList(screen, tui, palette, biome, x, y, w, h) {
+  const v = biome.vocab;
+  let cy = y;
+  if (h > 6) {
+    const rituals = (tui.state.rituals || []).filter((r) => isRitualDueToday(r) || r.completedToday);
+    let rx = screen.put(x + 1, cy, `⟳ ${v.rituals}: `, { fg: palette.ritual, bg: palette.bg, bold: true });
+    for (const r of rituals.slice(0, 3)) {
+      if (rx >= x + w - 12) break;
+      const chip = r.completedToday
+        ? `[✔ ${truncate(r.title, 11)}] `
+        : `[${r.progressCount}/${r.targetCount} ${truncate(r.title, 10)}] `;
+      rx = screen.put(rx, cy, chip, { fg: r.completedToday ? '#80ed99' : palette.text, bg: palette.bg });
+    }
+    screen.text(rx, cy, '[y]Open', { fg: palette.muted, bg: palette.bg }, x + w - rx);
+    cy += 1;
+    screen.hline(x, cy, w, '─', { fg: darken(palette.muted, 0.35), bg: palette.bg });
+    cy += 1;
+  }
+
+  const list = tui.getPouchItems();
+  if (list.length === 0) {
+    screen.text(x + 2, cy + 1, `No items in Today's ${v.pouch} yet.`, { fg: palette.muted, bg: palette.bg }, w - 4);
+    screen.text(x + 2, cy + 2, `► Press [b] and [Space] on a task, or [T] on any daily habit!`, { fg: palette.accent, bg: palette.bg }, w - 4);
+    return;
+  }
+
+  const availH = y + h - cy;
+  const itemsPerPage = Math.max(1, Math.floor(availH / 2));
+  tui.selectedIndex = Math.max(0, Math.min(tui.selectedIndex, list.length - 1));
+  const startIdx = Math.max(0, Math.min(tui.selectedIndex - Math.floor(itemsPerPage / 2), Math.max(0, list.length - itemsPerPage)));
+  const slice = list.slice(startIdx, startIdx + itemsPerPage);
+
+  slice.forEach((entry, idx) => {
+    const realIdx = startIdx + idx;
+    const selected = realIdx === tui.selectedIndex;
+    const rowY = cy + idx * 2;
+    const bg = selected ? palette.highlightBg : palette.bg;
+    if (selected) screen.fill(x, rowY, w, 2, { fg: palette.text, bg });
+
+    if (entry.kind === 'ritual') {
+      const r = entry.item;
+      const cad = CADENCES[r.cadence]?.short || 'DAILY';
+      let lx = x;
+      lx = screen.put(lx, rowY, selected ? '►' : ' ', { fg: palette.borderBright, bg, bold: true });
+      lx = screen.put(lx, rowY, '★', { fg: palette.gold, bg, bold: true });
+      lx = screen.put(lx, rowY, '⟳ ', { fg: palette.ritual, bg, bold: true });
+      const tag = `[${cad}]`;
+      lx = screen.text(lx, rowY, r.title, { fg: palette.text, bg, bold: selected }, Math.max(8, x + w - lx - strWidth(tag) - 2));
+      screen.text(lx + 1, rowY, tag, { fg: palette.ritual, bg }, x + w - lx - 1);
+
+      const charge = renderChargeBar(r.progressCount, r.targetCount, 8);
+      const steps = Array.isArray(r.steps) ? r.steps : [];
+      const stepNote = steps.length > 0 ? `  ${steps.filter((s) => s.done).length}/${steps.length} steps` : '';
+      screen.text(x + 3, rowY + 1, `${charge}${stepNote}  ‹${r.realm || 'Homestead'}›`, { fg: palette.muted, bg }, w - 4);
+      return;
+    }
+
+    const q = entry.item;
+    const rankMeta = RANKS[q.rank] || RANKS.C;
+    const hp = computeQuestHp(q);
+    const isBloom = biome.progressMode === 'bloom';
+    const isStandard = biome.progressMode === 'progress';
+    const progressPct = isBloom || isStandard ? 100 - hp.pct : hp.pct;
+
+    let lx = x;
+    lx = screen.put(lx, rowY, selected ? '►' : ' ', { fg: palette.borderBright, bg, bold: true });
+    lx = screen.put(lx, rowY, '★', { fg: palette.gold, bg, bold: true });
+    lx = screen.put(lx, rowY, ` ${q.rank} `, { fg: '#111111', bg: rankMeta.hex, bold: true });
+    lx = screen.put(lx, rowY, ' ', { bg });
+    lx = screen.text(lx, rowY, q.title, { fg: palette.text, bg, bold: selected }, Math.max(8, x + w - lx - 1));
+
+    let sx = x + 4;
+    sx = screen.text(sx, rowY + 1, `‹${truncate(q.realm || 'General', 14)}› `, { fg: palette.muted, bg });
+    sx = screen.put(sx, rowY + 1, isBloom ? 'Grow:' : isStandard ? 'Done:' : 'HP:', { fg: palette.muted, bg });
+    const barColor = isBloom ? palette.ritual : isStandard ? (progressPct >= 100 ? '#4ade80' : palette.xpBar) : hp.pct > 60 ? palette.hpFull : hp.pct > 25 ? palette.hpMid : palette.hpLow;
+    drawBar(screen, sx, rowY + 1, 8, progressPct, barColor, darken(palette.muted, 0.45), bg);
+    sx += 9;
+    const stepInfo = hp.totalCount > 0 ? `${hp.doneCount}/${hp.totalCount} steps` : `${progressPct}%`;
+    screen.text(sx, rowY + 1, stepInfo, { fg: palette.muted, bg }, x + w - sx);
+  });
+}
+
+function renderQuestInspector(screen, tui, palette, biome, x, y, w, h, explicitQuest = undefined) {
+  const q = explicitQuest !== undefined ? explicitQuest : tui.getSelectedQuest();
   const v = biome.vocab;
   if (!q) {
     screen.text(x + 2, y + 1, `Select a ${v.quest.toLowerCase()} or press [n] to create one.`, { fg: palette.muted, bg: palette.bg }, w - 4);
@@ -479,6 +574,7 @@ function renderRitualList(screen, tui, palette, biome, x, y, w, h) {
 
     let lx = x;
     lx = screen.put(lx, rowY, selected ? '►' : ' ', { fg: palette.borderBright, bg, bold: true });
+    lx = screen.put(lx, rowY, r.inPouch ? '★' : '·', { fg: r.inPouch ? palette.gold : palette.muted, bg, bold: Boolean(r.inPouch) });
     lx = screen.put(lx, rowY, r.completedToday ? '✔ ' : due ? '⟳ ' : '· ', {
       fg: r.completedToday ? '#80ed99' : due ? palette.ritual : palette.muted,
       bg,
@@ -498,13 +594,16 @@ function renderRitualList(screen, tui, palette, biome, x, y, w, h) {
       x + w - lx - 1
     );
 
-    // Line 2: Charge Bar + Realm
+    // Line 2: Charge Bar + Sub-Tasks + Realm
     const charge = renderChargeBar(r.progressCount, r.targetCount, 10);
+    const steps = Array.isArray(r.steps) ? r.steps : [];
+    const stepTag = steps.length > 0 ? `  [${steps.filter((s) => s.done).length}/${steps.length} steps]` : '';
     screen.segs(
       x + 3,
       rowY + 1,
       [
         [charge, { fg: r.completedToday ? '#80ed99' : palette.ritual, bg }],
+        stepTag ? [stepTag, { fg: palette.accent2, bg }] : null,
         [`  ‹${r.realm || 'Homestead'}›`, { fg: palette.muted, bg }],
         !due && !r.completedToday ? [biome.isPlain ? ' (Not due today)' : ' (Off-duty today)', { fg: palette.muted, bg }] : null,
       ],
@@ -513,8 +612,8 @@ function renderRitualList(screen, tui, palette, biome, x, y, w, h) {
   });
 }
 
-function renderRitualInspector(screen, tui, palette, biome, x, y, w, h) {
-  const r = tui.getSelectedRitual();
+function renderRitualInspector(screen, tui, palette, biome, x, y, w, h, explicitRitual = undefined) {
+  const r = explicitRitual !== undefined ? explicitRitual : tui.getSelectedRitual();
   const v = biome.vocab;
   if (!r) {
     screen.text(x + 2, y + 1, `Select a repeating item or press [P] for quick-add presets!`, { fg: palette.muted, bg: palette.bg }, w - 4);
@@ -538,6 +637,7 @@ function renderRitualInspector(screen, tui, palette, biome, x, y, w, h) {
         : due
         ? ['[⟳ DUE TODAY]', { fg: palette.ritual, bg: palette.bg, bold: true }]
         : ['[REST DAY]', { fg: palette.muted, bg: palette.bg }],
+      r.inPouch ? [` [★ IN ${v.pouch.toUpperCase()}]`, { fg: palette.gold, bg: palette.bg, bold: true }] : null,
       [`  ${v.realm}: `, { fg: palette.muted, bg: palette.bg }],
       [r.realm || 'Homestead', { fg: palette.accent, bg: palette.bg }],
     ],
@@ -565,7 +665,7 @@ function renderRitualInspector(screen, tui, palette, biome, x, y, w, h) {
   );
   cy += 1;
 
-  const pct = Math.round((Math.min(r.progressCount || 0, r.targetCount || 1) / Math.max(1, r.targetCount || 1)) * 100);
+  const pct = computeRitualProgressPct(r);
   const barW = Math.max(10, Math.min(20, w - 30));
   let bx = screen.put(x + 1, cy, biome.isPlain ? 'Progress:[' : 'Charges:[', { fg: palette.muted, bg: palette.bg });
   drawBar(screen, bx, cy, barW, pct, r.completedToday ? '#80ed99' : palette.ritual, darken(palette.muted, 0.45), palette.bg);
@@ -589,7 +689,39 @@ function renderRitualInspector(screen, tui, palette, biome, x, y, w, h) {
     ],
     w - 2
   );
-  cy += 2;
+  cy += 1;
+
+  // Sub-tasks (one-time, non-repeating)
+  screen.segs(
+    x + 1,
+    cy,
+    [
+      ['► SUB-TASKS (1-time) ', { fg: palette.accent, bg: palette.bg, bold: true }],
+      ['([1-9] Toggle · [s] Add · [T] Today)', { fg: palette.muted, bg: palette.bg }],
+    ],
+    w - 2
+  );
+  cy += 1;
+  const rSteps = r.steps || [];
+  if (rSteps.length === 0) {
+    screen.text(x + 3, cy, 'No one-time sub-tasks. Press [s] to add one.', { fg: palette.muted, bg: palette.bg }, w - 4);
+    cy += 1;
+  } else {
+    rSteps.slice(0, 9).forEach((st, idx) => {
+      if (cy >= y + h - 3) return;
+      screen.segs(
+        x + 2,
+        cy,
+        [
+          [st.done ? '[x] ' : `[${idx + 1}] `, { fg: st.done ? '#80ed99' : palette.hpFull, bg: palette.bg, bold: !st.done }],
+          [st.text, { fg: st.done ? palette.muted : palette.text, bg: palette.bg }],
+        ],
+        w - 3
+      );
+      cy += 1;
+    });
+  }
+  cy += 1;
 
   screen.segs(
     x + 1,
